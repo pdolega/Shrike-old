@@ -1,71 +1,41 @@
 // Benchmark editor: CodeMirror 6 + minimal Obsidian-style live preview.
 // Editor for the tauri/ benchmark app.
-import { EditorState, Compartment, RangeSetBuilder } from "@codemirror/state";
+import { EditorState, Compartment } from "@codemirror/state";
 import { EditorView, ViewPlugin, Decoration, keymap } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
-import { syntaxTree } from "@codemirror/language";
+import { syntaxTree, syntaxTreeAvailable } from "@codemirror/language";
+import { previewSpecs, activeSpans, isActive } from "./preview.js";
 import { shell } from "./shell.js";
 
 const now = () => performance.timeOrigin + performance.now();
 
-// ---- logging (buffered; flushed off the hot path) ----
+// ---- logging: buffered in memory, written only between measurement phases ----
 let buf = [];
 const log = (o) => buf.push(JSON.stringify(o));
-const flush = () => { if (buf.length) { shell.log(buf.join("\n")); buf = []; } };
-setInterval(flush, 500);
+const flush = async () => { if (buf.length) { const lines = buf.join("\n"); buf = []; await shell.log(lines); } };
 
-// ---- live preview ----
-const HIDE = new Set(["HeaderMark", "EmphasisMark", "CodeMark", "LinkMark", "URL"]);
-const MARK = {
-  StrongEmphasis: Decoration.mark({ class: "cm-strong" }),
-  Emphasis: Decoration.mark({ class: "cm-em" }),
-  InlineCode: Decoration.mark({ class: "cm-icode" }),
-  Link: Decoration.mark({ class: "cm-link" }),
-};
-const HEAD = [1, 2, 3, 4, 5, 6].map((n) => Decoration.line({ class: `cm-h${n}` }));
-const CODEBLOCK = Decoration.line({ class: "cm-codeblock" });
-const QUOTE = Decoration.line({ class: "cm-quote" });
+// Resolves after the next frame is produced: rAF runs before rendering, a message posted from it
+// runs after. A frame proxy, not proof of presentation (the end-to-end measurement covers that).
+const afterFrame = () => new Promise((resolve) => requestAnimationFrame(() => {
+  const c = new MessageChannel();
+  c.port1.onmessage = resolve;
+  c.port2.postMessage(0);
+}));
+
+// ---- live preview (rules in preview.js) ----
+const DECO = {};
+const styleDeco = (s) => (DECO[s.type + s.cls] ??= (s.type === "line" ? Decoration.line : Decoration.mark)({ class: `cm-${s.cls}` }));
 const hidden = Decoration.replace({});
 
 function build(view) {
-  const { state } = view;
-  const activeLines = new Set();
-  for (const r of state.selection.ranges) {
-    const a = state.doc.lineAt(r.from).number, b = state.doc.lineAt(r.to).number;
-    for (let l = a; l <= b; l++) activeLines.add(l);
-  }
+  const active = activeSpans(view.state);
   const decos = [];
-  const tree = syntaxTree(state);
-  for (const { from, to } of view.visibleRanges) {
-    tree.iterate({
-      from, to,
-      enter(node) {
-        const name = node.name;
-        const m = /^ATXHeading(\d)$/.exec(name);
-        if (m) { decos.push(HEAD[+m[1] - 1].range(state.doc.lineAt(node.from).from)); return; }
-        if (name === "FencedCode") {
-          for (let p = node.from; p <= node.to;) {
-            const line = state.doc.lineAt(p);
-            if (line.from >= from && line.from <= to) decos.push(CODEBLOCK.range(line.from));
-            p = line.to + 1;
-          }
-          return false;
-        }
-        if (name === "Blockquote") { decos.push(QUOTE.range(state.doc.lineAt(node.from).from)); return; }
-        if (MARK[name]) decos.push(MARK[name].range(node.from, node.to));
-        if (HIDE.has(name) && !activeLines.has(state.doc.lineAt(node.from).number)) {
-          let end = node.to;
-          if (name === "HeaderMark" && state.doc.sliceString(end, end + 1) === " ") end++;
-          if (end > node.from) decos.push(hidden.range(node.from, end));
-        }
-      },
-    });
+  for (const s of previewSpecs(view.state, view.visibleRanges[0]?.from ?? 0, view.visibleRanges.at(-1)?.to ?? 0)) {
+    if (s.type === "hide") { if (!isActive(active, s.from)) decos.push(hidden.range(s.from, s.to)); }
+    else decos.push(s.type === "line" ? styleDeco(s).range(s.from) : styleDeco(s).range(s.from, s.to));
   }
-  decos.sort((a, b) => a.from - b.from || a.value.startSide - b.value.startSide);
-  const b = new RangeSetBuilder();
-  for (const d of decos) b.add(d.from, d.to, d.value);
-  return b.finish();
+  return Decoration.set(decos, true);
 }
 
 const livePreview = ViewPlugin.fromClass(class {
@@ -78,14 +48,14 @@ const livePreview = ViewPlugin.fromClass(class {
 
 const mode = new Compartment();
 
-// ---- paint timing: rAF fires before paint; a message posted from it runs after the frame renders ----
-const chan = new MessageChannel();
-let pendingPaint = false;
-chan.port1.onmessage = () => { pendingPaint = false; log({ ev: "paint", t: now() }); };
+// ---- paint probe: first frame after a doc change, tagged with the key that caused it.
+// Keys typed before that frame are coalesced into it (they have no paint of their own).
+let lastKey = -1, probing = false;
 const paintProbe = EditorView.updateListener.of((u) => {
-  if (u.docChanged && !pendingPaint) {
-    pendingPaint = true;
-    requestAnimationFrame(() => chan.port2.postMessage(0));
+  if (u.docChanged && !probing) {
+    probing = true;
+    const id = lastKey;
+    afterFrame().then(() => { probing = false; log({ ev: "paint", id, t: now() }); });
   }
 });
 
@@ -114,23 +84,29 @@ async function main() {
   view.dispatch({ selection: { anchor: mid.to }, effects: EditorView.scrollIntoView(mid.to, { y: "center" }) });
   view.focus();
 
-  requestAnimationFrame(() => setTimeout(() => { log({ ev: "ready", t: now() }); flush(); }, 0));
+  // ready = target viewport parsed, styled (livePreview rebuilds on tree change) and on screen
+  while (!syntaxTreeAvailable(view.state, view.viewport.to)) await afterFrame();
+  await afterFrame();
+  log({ ev: "ready", t: now() });
+  await flush();
 
   await new Promise((r) => setTimeout(r, 1000));
-  if (cfg.autotype > 0) await autotype(view, cfg.autotype);
-  if (cfg.scroll) await scrollTest(view);
+  if (cfg.autotype > 0) { await autotype(view, cfg.autotype); await flush(); }
+  if (cfg.scroll) { await scrollTest(view); await flush(); }
   log({ ev: "done", t: now() });
-  flush();
+  await flush();
 }
 
 const CHARS = "the quick brown fox jumps over the lazy dog ";
 async function autotype(view, n) {
   for (let i = 0; i < n; i++) {
     const pos = view.state.selection.main.head;
-    log({ ev: "key", t: now() });
+    lastKey = i;
+    log({ ev: "key", id: i, t: now() });
     view.dispatch({ changes: { from: pos, insert: CHARS[i % CHARS.length] }, selection: { anchor: pos + 1 }, userEvent: "input.type" });
     await new Promise((r) => setTimeout(r, 50));
   }
+  while (probing) await afterFrame(); // last paint lands before the flush
 }
 
 async function scrollTest(view) {
@@ -150,4 +126,4 @@ async function scrollTest(view) {
   });
 }
 
-main().catch((e) => { log({ ev: "error", msg: String(e && e.stack || e) }); flush(); });
+main().catch((e) => { log({ ev: "error", msg: String(e?.stack || e) }); flush(); });

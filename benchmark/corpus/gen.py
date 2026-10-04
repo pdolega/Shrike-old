@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate deterministic markdown corpora: small (~1 KB), medium (~100 KB), large (~10 MB)."""
+"""Generate deterministic markdown corpora: small (~2 KB, one section), medium (~100 KB), large (~10 MB)."""
 import random
 from pathlib import Path
 

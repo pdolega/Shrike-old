@@ -1,0 +1,16 @@
+/* Also the visual spec for the native app (see ../../spec/live-preview.md). */
+html, body { margin: 0; height: 100%; background: #fff; }
+#editor, .cm-editor { height: 100%; }
+.cm-editor.cm-focused { outline: none; }
+.cm-scroller { font: 16px/1.5 -apple-system, system-ui, sans-serif; }
+.cm-content { padding: 24px 32px; }
+
+.cm-h1 { font-size: 2em; font-weight: 700; }
+.cm-h2 { font-size: 1.5em; font-weight: 700; }
+.cm-h3 { font-size: 1.25em; font-weight: 700; }
+.cm-h4, .cm-h5, .cm-h6 { font-weight: 700; }
+.cm-strong { font-weight: 700; }
+.cm-em { font-style: italic; }
+.cm-icode, .cm-codeblock { font-family: ui-monospace, Menlo, monospace; font-size: 0.9em; background: #f2f2f2; }
+.cm-link { color: #0a66d8; text-decoration: underline; }
+.cm-quote { color: #666; border-left: 3px solid #ccc; padding-left: 12px; }

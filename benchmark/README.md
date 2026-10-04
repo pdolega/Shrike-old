@@ -3,8 +3,9 @@
 Throwaway spike. Goal: pick the app shell for Shrike with **measured** numbers instead of
 estimates. Nothing here ships; the winner gets rebuilt properly.
 
-Status: **WIP, paused.** Only the corpus generator and the shared web editor (unfinished)
-exist. No app is built yet.
+Status: **WIP.** Corpus generator, shared live-preview spec + golden fixtures, and the web
+editor (CM6, builds and runs in WebKit) are done. Apps and harness are in progress: Tauri first,
+native once a Mac build host is available.
 
 ## Project context
 
@@ -70,34 +71,59 @@ Native only wins if the text engine is built well (TextKit 2 reportedly degrades
 ~3–10k lines — hence the TextKit 1/2 flag).
 
 **Fairness rule:** both apps implement the same live-preview feature set and both style only
-what's visible / what changed. Neither gets optimizations the other lacks.
+what's visible / what changed. Neither gets optimizations the other lacks. Enforced, not
+trusted: the rules live in [`spec/live-preview.md`](spec/live-preview.md), and
+`spec/fixtures/*.golden.json` (generated from the CM6 implementation by `npm run golden`) is the
+exact list of styled/hidden ranges the native app must reproduce.
 
 ## Methodology
 
 Both apps do the same minimal thing: open a `.md`, apply live-preview styling (headings,
 bold/italic, inline code, links, hidden markers off cursor line), accept typing. Nothing else.
 
-**Corpus** (`corpus/gen.py`, deterministic, gitignored output): `small.md` ~2 KB,
+**Corpus** (`corpus/gen.py`, deterministic, gitignored output): `small.md` ~2 KB (one section),
 `medium.md` ~100 KB (~800 lines), `large.md` ~10 MB (~82k lines). Mixed headings, lists,
 emphasis, links, code blocks, quotes.
 
 **App ↔ harness protocol.** Env vars in: `BENCH_DOC`, `BENCH_LOG`, `BENCH_AUTOTYPE=<n>`,
-`BENCH_SCROLL=1`. App appends JSON lines to `BENCH_LOG` (buffered, flushed every 500 ms —
-never on the keystroke path), wall-clock epoch ms:
-`ready` (doc loaded + first frame), `key` (synthetic key t0), `paint` (first frame after a
-doc change), `frame` (scroll frame dt), `done`, `error`.
+`BENCH_SCROLL=1`. App appends JSON lines to `BENCH_LOG`, buffered in memory and written only
+**between phases** (after ready, after typing, after scroll, at done — never during a measured
+phase); wall-clock epoch ms:
+- `ready` — target viewport (cursor at mid-doc, centered) parsed, styled, and a frame produced.
+- `key` `{id}` — synthetic edit t0.
+- `paint` `{id}` — first frame after a doc change, tagged with the `key` that caused it. Keys
+  typed before that frame are coalesced (no `paint` of their own); the harness reports the
+  coalesced count. A frame *proxy* (web: rAF + posted message; native: after `displayIfNeeded()`),
+  not proof the pixels were presented — that's what the end-to-end measurement is for.
+- `frame` `{dt}` (scroll), `done`, `error`.
+
+**Window:** fixed 1200×800 pt content area, so wrapping (and therefore layout work) is identical.
+
+**One phase per launch:** launch/idle-memory runs set neither `BENCH_AUTOTYPE` nor `BENCH_SCROLL`;
+typing and scroll runs are separate launches. Phases never overlap (e.g. the idle-memory sample
+can't catch the first keystrokes).
 
 | Metric | How |
 |---|---|
-| Launch → ready | Harness timestamps spawn of `Contents/MacOS/<bin>`; app logs `ready` after first frame with doc shown, cursor at mid-doc. Median/p95 of 20 runs, per corpus size (large = "open 10 MB"). First run reported separately (cold disk cache). |
-| Typing latency (in-app) | `BENCH_AUTOTYPE=500`: app inserts chars at mid-doc of `large.md` every 50 ms via its own editor API; latency = `key` → next `paint`. Web: rAF + MessageChannel (post-render). Native: next display-link tick. Excludes OS input path + compositor. |
-| Typing latency (end-to-end) | Optional: `harness/keyinject` posts real CGEvents (needs Accessibility permission for the terminal) + manual [Typometer](https://github.com/frarees/typometer) once per app to sanity-check in-app numbers. |
-| Memory | `footprint` summed over the app pid and, for Tauri, the WebKit XPC processes (`com.apple.WebKit.*`) that appeared after launch (they're launchd children, not app children — easy to miss). Idle (2 s after ready) and after typing. |
-| Scroll | `BENCH_SCROLL=1`: scroll `large.md` 60 px/frame for 5 s; count frames over 1.5× refresh interval. |
+| Launch → ready | Harness timestamps spawn of `Contents/MacOS/<bin>`; app logs `ready` after first frame with doc shown, cursor at mid-doc. Warm: median/p95 of 20 runs, per corpus size (large = "open 10 MB"). Cold: see Rules. |
+| Typing latency (end-to-end) — **decides** | `harness/keyinject` posts real CGEvents at mid-doc (needs Accessibility permission for the terminal), screen change detected by [Typometer](https://github.com/frarees/typometer); ≥200 keystrokes per app on `medium.md` and `large.md`, same input trace (`CHARS` in `main.js`) at 50 ms cadence, same window geometry; detection region placed right of the caret so caret blink isn't counted as a change. Same measurement path for both apps, so this is the number the decision uses. |
+| Typing latency (in-app) — diagnostic | `BENCH_AUTOTYPE=500`: app inserts chars at mid-doc every 50 ms via its own editor API; latency = `key` → `paint` with the same id. Run on `medium.md` (realistic) and `large.md` (worst case). Web: rAF + MessageChannel (after the frame is produced). Native: after `displayIfNeeded()` returns on the next display-link tick (forces layout+draw before logging). The two probes are **not** equivalent — use these to explain where time goes (e.g. restyle cost), never to compare apps. |
+| Memory | `footprint` summed over the app pid and, for Tauri, the WebKit XPC processes (`com.apple.WebKit.*`) that appeared after launch (they're launchd children, not app children — easy to miss). Attribution is only clean if **no other WebKit client is running** (Safari, Mail, …) — harness refuses to start otherwise. Idle (2 s after ready) and after typing. |
+| Scroll | `BENCH_SCROLL=1`: scroll `large.md` 60 px/frame for 5 s; count frames over 1.5× refresh interval. Programmatic: web sets `scrollTop`, native calls `scroll(_:)` on the clip view — different code paths from trackpad scrolling, so this compares render cost under programmatic scroll, not real gesture feel. |
 | Bundle size | `du -sh` of the built `.app`. |
 
-Rules: release builds only, AC power, nothing else heavy running, note display refresh rate
-(60 vs 120 Hz). Output: `results/summary.md` (median + p95 per metric per app) + CSV.
+Rules:
+- Release builds only, AC power, nothing else heavy running, note display refresh rate (60 vs 120 Hz).
+- **No other WebKit apps running** (Safari, Mail, etc.) — they share/prewarm WebKit processes,
+  skewing both Tauri startup and memory attribution.
+- **Cold start** = after `sudo purge` (flushes the file cache) with WebKit processes gone; one
+  cold run per app per corpus, repeated 5× (purge before each). **Warm start** = the 20-run
+  median/p95. Reported separately.
+- **Interleave** apps run-by-run (A B A B …, alternating which goes first per corpus) so thermal
+  drift and background activity hit both equally; log `pmset -g therm` before/after each block
+  and discard blocks with thermal warnings.
+
+Output: `results/summary.md` (median + p95 per metric per app) + CSV.
 
 Machine for first run: Apple M5 Pro, macOS 26.6, 3024×1964 Retina. Toolchain: Node 26,
 Rust 1.95, Swift 6.3 (Command Line Tools only, no Xcode → native app bundled by script),
@@ -108,7 +134,8 @@ Tauri CLI 2.12, CodeMirror view 6.43.
 ```
 benchmark/
   corpus/       gen.py → small.md, medium.md, large.md
-  web-editor/   CM6 + live preview + timing hooks for tauri/ — src/main.js done; shell.js + build.mjs TODO
+  spec/         live-preview.md (rules + visual spec), fixtures/*.md + *.golden.json (reference output)
+  web-editor/   CM6 + live preview + timing hooks for tauri/ — `npm run build` → dist/, `npm test` checks golden files
   tauri/        TODO: Tauri 2 app (Rust commands: init → {doc, autotype, scroll}, log)
   native/       TODO: AppKit + NSTextView app (swiftc -O + hand-made .app bundle)
   harness/      TODO: bench.py (orchestrate, footprint, stats), keyinject.swift (CGEvent)
@@ -117,8 +144,6 @@ benchmark/
 
 ## Remaining work
 
-1. `web-editor/src/shell.js` — Tauri adapter: `init()` → `{doc, autotype, scroll}` via
-   `invoke`, `log(lines)` via `invoke`; `build.mjs` (esbuild → `dist/`).
-2. `tauri/` app + `native/` app (same protocol, same live-preview feature set).
-3. Harness + stats + summary table.
-4. Run; decide Tauri vs native.
+1. `tauri/` app + `native/` app (same protocol, native must match the golden fixtures).
+2. Harness + stats + summary table.
+3. Run; decide Tauri vs native.
