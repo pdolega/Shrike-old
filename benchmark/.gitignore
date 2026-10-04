@@ -1,0 +1,7 @@
+node_modules/
+dist/
+build/
+target/
+out/
+corpus/*.md
+results/raw/
