@@ -1,8 +1,9 @@
 // Bundle src/ → dist/ (static files the Tauri app serves).
 import { build } from "esbuild";
-import { cpSync, mkdirSync } from "node:fs";
+import { cpSync, mkdirSync, rmSync } from "node:fs";
 
-mkdirSync("dist", { recursive: true });
+rmSync("dist", { recursive: true, force: true }); // dist/ is embedded whole by tauri/
+mkdirSync("dist");
 await build({
   entryPoints: ["src/main.js"], bundle: true, minify: true,
   format: "esm", target: "safari17", outfile: "dist/main.js",

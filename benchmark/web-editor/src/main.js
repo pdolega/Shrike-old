@@ -4,7 +4,7 @@ import { EditorState, Compartment } from "@codemirror/state";
 import { EditorView, ViewPlugin, Decoration, keymap } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
-import { syntaxTree, syntaxTreeAvailable } from "@codemirror/language";
+import { syntaxTree, syntaxTreeAvailable, forceParsing } from "@codemirror/language";
 import { previewSpecs, activeSpans, isActive } from "./preview.js";
 import { shell } from "./shell.js";
 
@@ -19,7 +19,7 @@ const flush = async () => { if (buf.length) { const lines = buf.join("\n"); buf 
 // runs after. A frame proxy, not proof of presentation (the end-to-end measurement covers that).
 const afterFrame = () => new Promise((resolve) => requestAnimationFrame(() => {
   const c = new MessageChannel();
-  c.port1.onmessage = resolve;
+  c.port1.onmessage = () => { c.port1.close(); resolve(); };
   c.port2.postMessage(0);
 }));
 
@@ -79,14 +79,24 @@ async function main() {
     }),
   });
 
+  cfg.doc = null; // CM6 holds the text now; don't keep a second copy alive through the run
+
   // cursor at end of the line in the middle of the doc
   const mid = view.state.doc.lineAt(Math.floor(view.state.doc.length / 2));
   view.dispatch({ selection: { anchor: mid.to }, effects: EditorView.scrollIntoView(mid.to, { y: "center" }) });
   view.focus();
 
-  // ready = target viewport parsed, styled (livePreview rebuilds on tree change) and on screen
-  while (!syntaxTreeAvailable(view.state, view.viewport.to)) await afterFrame();
+  // shown = first frame with the doc at mid-doc; ready = that viewport parsed + styled (livePreview
+  // rebuilds on tree change) and on screen. On large docs the gap is the markdown parse up to mid-doc.
   await afterFrame();
+  log({ ev: "shown", t: now() });
+  // Parse up to the viewport now instead of in CM6's background chunks (which pause up to 500 ms
+  // each where requestIdleCallback is missing, as in WebKit) — what a speed-first app would do.
+  // Styling can rewrap lines and grow the viewport, so repeat until the current one is parsed.
+  do {
+    if (!forceParsing(view, view.viewport.to, 60_000)) throw new Error("viewport not parsed");
+    await afterFrame();
+  } while (!syntaxTreeAvailable(view.state, view.viewport.to));
   log({ ev: "ready", t: now() });
   await flush();
 
@@ -95,17 +105,20 @@ async function main() {
   if (cfg.scroll) { await scrollTest(view); await flush(); }
   log({ ev: "done", t: now() });
   await flush();
+  shell.exit(0);
 }
 
 const CHARS = "the quick brown fox jumps over the lazy dog ";
 async function autotype(view, n) {
+  const start = performance.now(); // key i is due at start + i·50 ms; a late key fires immediately
   for (let i = 0; i < n; i++) {
+    await new Promise((r) => setTimeout(r, Math.max(0, start + i * 50 - performance.now())));
     const pos = view.state.selection.main.head;
     lastKey = i;
     log({ ev: "key", id: i, t: now() });
     view.dispatch({ changes: { from: pos, insert: CHARS[i % CHARS.length] }, selection: { anchor: pos + 1 }, userEvent: "input.type" });
-    await new Promise((r) => setTimeout(r, 50));
   }
+  await new Promise((r) => setTimeout(r, 50));
   while (probing) await afterFrame(); // last paint lands before the flush
 }
 
@@ -126,4 +139,4 @@ async function scrollTest(view) {
   });
 }
 
-main().catch((e) => { log({ ev: "error", msg: String(e?.stack || e) }); flush(); });
+main().catch((e) => { log({ ev: "error", t: now(), msg: String(e?.stack || e) }); flush().finally(() => shell.exit(1)); });
