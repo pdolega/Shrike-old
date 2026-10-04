@@ -1,5 +1,5 @@
 // Benchmark editor: CodeMirror 6 + minimal Obsidian-style live preview.
-// Shared verbatim by a-tauri, b-appkit-webview and d-electron.
+// Editor for the tauri/ benchmark app.
 import { EditorState, Compartment, RangeSetBuilder } from "@codemirror/state";
 import { EditorView, ViewPlugin, Decoration, keymap } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
