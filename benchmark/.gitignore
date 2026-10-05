@@ -5,3 +5,4 @@ target/
 out/
 corpus/*.md
 results/raw/
+__pycache__/

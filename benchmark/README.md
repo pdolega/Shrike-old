@@ -148,12 +148,16 @@ benchmark/
                 webview starts and sent as raw bytes (no JSON); Tauri `compression` on (assets
                 brotli'd: ~350 KB smaller bundle for ~1–3 ms decode at startup — noted in results)
   native/       TODO: AppKit + NSTextView app (swiftc -O + hand-made .app bundle)
-  harness/      TODO: bench.py (orchestrate, footprint, stats), keyinject.swift (CGEvent)
+  harness/      bench.py — orchestrate runs (interleaved, one phase per launch), footprint/PSS, stats
+                `bench.py --app tauri=<.app> [--app native=<.app>] [--runs 20] [--phases launch,cold,typing,scroll,size]`;
+                Linux smoke: `--app tauri=<binary> --wrap "xvfb-run -a"`; `bench.py summarize <raw dir>`
+                TODO: keyinject.swift (real CGEvent injection for the end-to-end Typometer run; needs a Mac)
   results/      summary.md + CSV
 ```
 
 ## Remaining work
 
 1. `native/` app (same protocol, must match the golden fixtures).
-2. Harness + stats + summary table.
+2. ~~Harness + stats + summary table.~~ Done (`harness/bench.py`); macOS paths (footprint, purge,
+   pmset, `.app` launch) untested until the first Mac run. Still TODO: `harness/keyinject.swift`.
 3. Run; decide Tauri vs native.
