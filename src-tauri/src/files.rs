@@ -1,0 +1,160 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+pub fn read_text(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8 text.", path.display()))
+}
+
+/// Atomic write: unique temp file in the target's directory, fsync, rename over the target.
+/// Follows symlinks (writes the real file) and keeps the original permissions.
+pub fn write_text(path: &Path, contents: &str) -> Result<(), String> {
+    let fail = |e: std::io::Error| format!("Could not save {}: {e}", path.display());
+    let is_symlink = fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false);
+    let target: PathBuf = match fs::canonicalize(path) {
+        Ok(t) => t,
+        // A symlink whose target vanished: never replace the link with a regular file.
+        Err(_) if is_symlink => {
+            return Err(format!("Could not save {}: the symlink's target no longer exists.", path.display()))
+        }
+        Err(_) => path.to_path_buf(), // genuinely new file
+    };
+    let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(fail)?;
+    tmp.write_all(contents.as_bytes()).map_err(fail)?;
+    tmp.as_file().sync_all().map_err(fail)?;
+    let perms = match fs::metadata(&target) {
+        Ok(meta) => meta.permissions(),
+        // New file: NamedTempFile is 0600; use a normal document mode.
+        Err(_) => {
+            use std::os::unix::fs::PermissionsExt;
+            fs::Permissions::from_mode(0o644)
+        }
+    };
+    fs::set_permissions(tmp.path(), perms).map_err(fail)?;
+    tmp.persist(&target).map_err(|e| fail(e.error))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn read_file(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || read_text(Path::new(&path)))
+        .await
+        .map_err(|e| format!("Could not read file: {e}"))?
+}
+
+#[tauri::command]
+pub async fn write_file(path: String, contents: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || write_text(Path::new(&path), &contents))
+        .await
+        .map_err(|e| format!("Could not save file: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    fn roundtrip(bytes: &[u8]) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.md");
+        fs::write(&p, bytes).unwrap();
+        let text = read_text(&p).unwrap();
+        write_text(&p, &text).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), bytes);
+    }
+
+    #[test]
+    fn roundtrips_bytes_exactly() {
+        roundtrip(b"# a\nb\n");
+        roundtrip(b"# a\r\nb\r\n");
+        roundtrip(b"# a\rb\r");
+        roundtrip(b"mixed\r\nends\nhere\r");
+        roundtrip(b"\xEF\xBB\xBF# bom\n");
+        roundtrip(b"no final newline");
+        roundtrip(b"");
+    }
+
+    #[test]
+    fn rejects_non_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("bin.md");
+        fs::write(&p, [0xff, 0xfe, 0x00]).unwrap();
+        let err = read_text(&p).unwrap_err();
+        assert!(err.contains("not valid UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn missing_file_is_an_error() {
+        let err = read_text(Path::new("/nonexistent/x.md")).unwrap_err();
+        assert!(err.contains("Could not read"), "{err}");
+    }
+
+    #[test]
+    fn write_into_missing_dir_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("gone/x.md");
+        let err = write_text(&p, "x").unwrap_err();
+        assert!(err.contains("Could not save"), "{err}");
+        assert!(!dir.path().join("gone").exists());
+    }
+
+    #[test]
+    fn failed_write_leaves_no_temp_and_keeps_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.md");
+        fs::write(&p, "old").unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let res = write_text(&p, "new");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(res.is_err());
+        assert_eq!(fs::read_to_string(&p).unwrap(), "old");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn write_preserves_permissions_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.md");
+        fs::write(&p, "old").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        write_text(&p, "new").unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "new");
+        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn new_file_gets_default_mode_644() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("new.md");
+        write_text(&p, "x").unwrap();
+        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o644);
+    }
+
+    #[test]
+    fn dangling_symlink_is_an_error_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link.md");
+        std::os::unix::fs::symlink(dir.path().join("gone.md"), &link).unwrap();
+        let err = write_text(&link, "x").unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn write_through_symlink_updates_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.md");
+        let link = dir.path().join("link.md");
+        fs::write(&target, "old").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_text(&link, "new").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    }
+}
