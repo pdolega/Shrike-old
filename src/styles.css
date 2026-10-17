@@ -21,7 +21,8 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 .cm-editor { height: 100%; background: var(--bg); color: var(--fg); }
 .cm-editor.cm-focused { outline: none; }
 .cm-scroller { font-family: var(--font-editor); font-size: 16px; line-height: 1.7; }
-.cm-content { max-width: 72ch; margin: 0 auto; padding: 12vh 24px 40vh; caret-color: var(--fg); }
+/* .cm-editor prefix: CodeMirror's scoped base theme (.ͼ1 .cm-content) otherwise wins and resets margin/padding. */
+.cm-editor .cm-content { box-sizing: border-box; max-width: 72ch; margin: 0 auto; padding: 12vh 24px 40vh; caret-color: var(--fg); }
 .cm-cursor { border-left-color: var(--fg); }
 
 /* rendered view */
