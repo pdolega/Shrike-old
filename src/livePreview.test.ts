@@ -99,6 +99,13 @@ describe("links", () => {
       expect(hiddenText(doc, decos(doc, cursor(0)))).toEqual([]);
     },
   );
+  test("formatting inside a link label is styled and its markers hidden", () => {
+    const doc = "x\n\n[**b** and `c`](u)\n";
+    const ds = decos(doc, cursor(0));
+    expect(hiddenText(doc, ds)).toEqual(["[", "**", "**", "`", "`", "](u)"]);
+    expect(ds.some((d) => d.cls === "cm-strong")).toBe(true);
+    expect(ds.some((d) => d.cls === "cm-icode")).toBe(true);
+  });
   test("[text](url) still hides syntax", () => {
     const doc = "x\n\n[text](url)\n";
     expect(hiddenText(doc, decos(doc, cursor(0)))).toEqual(["[", "](url)"]);

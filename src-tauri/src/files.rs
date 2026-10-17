@@ -20,6 +20,10 @@ pub fn write_text(path: &Path, contents: &str) -> Result<(), String> {
         }
         Err(_) => path.to_path_buf(), // genuinely new file
     };
+    // Rename only needs a writable folder, so respect the file's own read-only bit explicitly.
+    if fs::metadata(&target).is_ok_and(|m| m.permissions().readonly()) {
+        return Err(format!("Could not save {}: the file is read-only.", path.display()));
+    }
     let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
 
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(fail)?;
@@ -125,6 +129,18 @@ mod tests {
         write_text(&p, "new").unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), "new");
         assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn read_only_file_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("ro.md");
+        fs::write(&p, "old").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o444)).unwrap();
+        let err = write_text(&p, "new").unwrap_err();
+        assert!(err.contains("read-only"), "{err}");
+        assert_eq!(fs::read_to_string(&p).unwrap(), "old");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 

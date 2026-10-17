@@ -85,7 +85,7 @@ export function buildDecorations(
             hide(marks[0].from, marks[0].to, from, to); // "[" or "!["
             hide(marks[1].from, node.to, from, to); // "](url "title")" / "][ref]"
           }
-          return false; // children (URL, LinkTitle, LinkMark) handled above
+          // Descend so emphasis/code inside the label is styled; URL/LinkTitle/LinkMark get no decorations.
         }
       },
     });
