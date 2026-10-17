@@ -1,0 +1,85 @@
+# Shrike POC — rendered + source markdown editor (Tauri)
+
+Status: approved · 2026-10-13 · revised 2026-10-14 after Codex/Grok review
+
+## Goal
+
+Smallest app that proves the chosen stack: open a `.md` file, edit it in a rendered
+(live-preview) view or raw source view, save it back losslessly. Fast enough to feel instant.
+Foundation for later AI + MCP work; none of that is in scope here.
+
+## Decisions (agreed)
+
+- **Shell:** Tauri 2.12 (stable, not 3.0 alpha), macOS first.
+- **Editor:** CodeMirror 6 + `@codemirror/lang-markdown` (GFM). Markdown text is the only
+  source of truth. Rendered view = live-preview decorations; source view = same editor,
+  decorations off. No second document model, no serialization step.
+- **Frontend:** plain TypeScript + Vite, no UI framework. Thin glue only.
+- **Backend:** Rust. File I/O now; later the heavy parts (MCP server, AI, diff, search).
+- **Look:** Write_On-inspired — single centered column, near-zero chrome, **monospace by
+  default** (font is one CSS variable), dark/light follows system.
+
+## Features
+
+| Feature | Behaviour |
+|---|---|
+| Rendered view | Headings (ATX `#` and setext `===`/`---`) sized by level; bold, italic, inline code, links, block quotes, fenced code styled; markdown markers (`#`, `===`, `**`, `*`, `` ` ``, `[]()` syntax and destination/title of labeled links) hidden except on lines containing the cursor/selection. Bare URLs and `<autolinks>` stay visible. |
+| Source view | Same text, no hiding; light syntax colouring. |
+| Toggle | ⌘/ switches views. Text, cursor, selection, scroll position, undo history unchanged. |
+| New / Open / Save / Save As | ⌘N, ⌘O, ⌘S, ⇧⌘S. Native dialogs (`tauri-plugin-dialog`). |
+| Title + dirty state | Window title `name.md` + `•` when unsaved. |
+| Close guard | Single-window app: closing the window quits. ⌘W, red close button, ⌘Q, Dock → Quit, ⌘N, ⌘O and Finder-open with unsaved changes → Save / Don't Save / Cancel. (Dock Quit depends on Tauri delivering `ExitRequested`; verified manually, documented as a known gap if it doesn't.) |
+| CLI open | `shrike path/to/file.md` (or `open -a Shrike file.md`) opens that file. |
+
+Out of scope: AI, MCP, tables/images widgets, sidebar/multi-file, tabs, autosave, settings UI,
+file associations, cross-platform builds, code signing.
+
+## Architecture
+
+```
+src-tauri/ (Rust)
+  main.rs / lib.rs     app setup, menu (New/Open/Save/Save As/Toggle view), close guard
+  files.rs             async read_file(path) -> String, write_file(path, contents)
+                       (UTF-8 required; atomic write via unique temp file + rename;
+                       blocking I/O off the main thread)
+src/ (TypeScript)
+  main.ts              boot: create editor, wire menu events, load CLI file if given
+  editor.ts            EditorView factory, view-mode compartment, theme
+  livePreview.ts       ViewPlugin: decorations over visibleRanges from the lezer tree
+  doc.ts               decode/encode file text (BOM, line endings)
+  controller.ts        path, dirty flag, open/save/close guard (host-agnostic, serialized actions)
+  styles.css           column layout, monospace font var, light/dark tokens
+```
+
+- Menu actions are native (Tauri menu) → emitted as events to the frontend.
+- Dirty tracking: remember the CM6 doc at last save; dirty = `!doc.eq(savedDoc)`
+  (so undoing back to the saved state clears the dot).
+- File format is decoded on open and re-applied on save: the editor always holds `\n`-only
+  text without BOM (so parsing, cursor lines and paste behave normally); the file's BOM and
+  line ending (LF / CRLF / CR) are remembered and written back. Files with a single line-ending
+  style and/or BOM round-trip byte-identical. **Files with mixed line endings are normalized
+  to their dominant ending on save** (accepted POC trade-off). Trailing newline is untouched.
+
+## Performance rules (from research)
+
+- No IPC on the keystroke path; IPC only for open/save/menu/lifecycle.
+- Live preview builds decorations for `visibleRanges` only; rebuild on doc, viewport,
+  selection or parse-tree change.
+- No layout reads during decoration building; reuse decoration instances.
+- Release build with LTO; window shown only when the editor is ready (no white flash).
+
+## Verification
+
+1. **Lossless round-trip:** open → save without edits → byte-identical (generated corpus
+   through the real decode → editor → encode pipeline, plus LF / CRLF / CR / BOM /
+   no-trailing-newline fixtures). Automated test.
+2. **Toggle invariance:** toggling views never changes the doc. Automated test.
+3. **Live preview unit tests:** marker hidden off cursor line, shown on cursor line, headings
+   get the right class.
+4. **Manual:** `benchmark/corpus/large.md` (10 MB) opens and types without visible lag;
+   record rough release-build launch-to-editable time in ms (`SHRIKE_TIMING=1`).
+
+## Open questions
+
+None blocking. Later: sidecar format for Write_On-style alternatives/dim/overflow; MCP
+server design (see research notes in `benchmark/README.md`).
