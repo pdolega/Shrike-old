@@ -2,11 +2,11 @@ import { describe, expect, test, vi } from "vitest";
 import { EditorSelection, StateEffect, StateField, type EditorState, type TransactionSpec } from "@codemirror/state";
 import { redo, undo } from "@codemirror/commands";
 import { applyChanges, documentIdentity, getIdentity, readDocument, type Change, type EditTarget } from "./bridge";
-import { DocumentController, type Host } from "./controller";
+import { DocumentController, type Host, type SaveChoice } from "./controller";
 import { createEditorState, setEditableEffect, toggleModeEffect } from "./editor";
 
 /** A controller over a real EditorState (no DOM in this test env); the target dispatches like a view. */
-function setup(files: Record<string, string> = {}) {
+function setup(files: Record<string, string> = {}, ask: () => Promise<SaveChoice> = async () => "discard") {
   const host: Host = {
     readFile: vi.fn(async (p: string) => {
       if (!(p in files)) throw `Could not read ${p}`;
@@ -15,7 +15,7 @@ function setup(files: Record<string, string> = {}) {
     writeFile: vi.fn(async (p: string, c: string) => ((files[p] = c), p)),
     pickOpenPath: vi.fn(async () => Object.keys(files)[0] ?? null),
     pickSavePath: vi.fn(async () => "/tmp/new.md"),
-    askSaveChanges: vi.fn(async () => "discard" as const),
+    askSaveChanges: vi.fn(ask),
     showError: vi.fn(async () => {}),
     setTitle: () => {},
   };
@@ -31,6 +31,7 @@ function setup(files: Record<string, string> = {}) {
       return state;
     },
     dispatch: (spec: TransactionSpec) => void (state = state.update(spec).state),
+    isBusy: () => c.isBusy(),
   };
   const type = (text: string, at = state.doc.length) =>
     target.dispatch({ changes: { from: at, insert: text }, selection: EditorSelection.cursor(at + text.length), userEvent: "input.type" });
@@ -176,9 +177,6 @@ describe("applyChanges", () => {
     ["exactly one past the end", [{ from: 3, to: 4, insert: "" }]],
     ["negative", [{ from: -1, to: 0, insert: "" }]],
     ["from > to", [{ from: 2, to: 1, insert: "" }]],
-    ["not an integer", [{ from: 0.5, to: 1, insert: "" }]],
-    ["NaN", [{ from: NaN, to: 1, insert: "" }]],
-    ["insert not a string", [{ from: 0, to: 0, insert: 5 as unknown as string }]],
     ["second change bad", [{ from: 0, to: 1, insert: "X" }, { from: 2, to: 9, insert: "" }]],
   ])("out_of_range: %s → rejected, nothing changed", (_name, changes) => {
     const { target, type, getState } = setup();
@@ -198,6 +196,74 @@ describe("applyChanges", () => {
     const before = getState();
     expect(agentEdit(target, changes)).toMatchObject({ ok: false, code: "overlapping_edits" });
     expect(getState()).toBe(before);
+  });
+
+  test.each<[string, Change[]]>([
+    ["no changes", []],
+    ["CRLF in insert", [{ from: 0, to: 0, insert: "X\r\nY" }]],
+    ["lone CR in insert", [{ from: 0, to: 0, insert: "\r" }]],
+    ["BOM in insert", [{ from: 0, to: 0, insert: "a\uFEFF" }]],
+    ["CR in a later change", [{ from: 0, to: 0, insert: "ok" }, { from: 1, to: 1, insert: "\r" }]],
+    ["not an integer", [{ from: 0.5, to: 1, insert: "" }]],
+    ["to not an integer", [{ from: 0, to: 1.5, insert: "" }]],
+    ["NaN", [{ from: NaN, to: 1, insert: "" }]],
+    ["insert not a string", [{ from: 0, to: 0, insert: 5 as unknown as string }]],
+  ])("invalid_arguments: %s → rejected, nothing changed", (_name, changes) => {
+    const { target, type, getState } = setup();
+    type("abc");
+    const before = getState();
+    expect(agentEdit(target, changes)).toMatchObject({ ok: false, code: "invalid_arguments" });
+    expect(getState()).toBe(before);
+  });
+
+  test("empty changes do not split history: type, apply([]), type, undo → both typings undone", () => {
+    const { target, type, run, text } = setup();
+    type("ab");
+    expect(agentEdit(target, [])).toMatchObject({ ok: false, code: "invalid_arguments" });
+    type("c");
+    run(undo);
+    expect(text()).toBe("");
+  });
+
+  test.each(["human", "agent"] as const)("%s same-length replacement bumps the revision; held revision → stale_revision", (writer) => {
+    const { target, type, getState, text } = setup();
+    type("cat");
+    const held = readDocument(getState());
+    const change = { from: 1, to: 2, insert: "u" };
+    if (writer === "human") target.dispatch({ changes: change, userEvent: "input.type" });
+    else expect(applyChanges(target, held.id, held.revision, [change]).ok).toBe(true);
+    expect(getIdentity(getState()).revision).toBe(held.revision + 1);
+    const edited = getState();
+    expect(applyChanges(target, held.id, held.revision, [{ from: 0, to: 3, insert: "dog" }])).toMatchObject({ ok: false, code: "stale_revision" });
+    expect(getState()).toBe(edited);
+    expect(text()).toBe("cut");
+  });
+
+  test.each(["quit", "new"] as const)("busy while the save prompt for %s is pending; works after Cancel", async (action) => {
+    let answer!: (c: SaveChoice) => void;
+    const { c, target, type, text, getState } = setup({}, () => new Promise((res) => (answer = res)));
+    type("abc");
+    expect(c.isBusy()).toBe(false);
+    const done = action === "quit" ? c.closeAndQuit(async () => {}) : c.newDocument();
+    expect(c.isBusy()).toBe(true);
+    await vi.waitFor(() => expect(answer).toBeDefined());
+    const before = getState();
+    expect(agentEdit(target, [{ from: 0, to: 0, insert: "X" }])).toMatchObject({ ok: false, code: "busy" });
+    expect(getState()).toBe(before);
+    answer("cancel");
+    await done;
+    expect(c.isBusy()).toBe(false);
+    expect(agentEdit(target, [{ from: 0, to: 0, insert: "X" }]).ok).toBe(true);
+    expect(text()).toBe("Xabc");
+  });
+
+  test("closing is reported before busy", async () => {
+    const { c, target, type, getState } = setup();
+    type("abc");
+    void c.closeAndQuit(() => new Promise(() => {})); // exit never resolves: frozen and still busy
+    await vi.waitFor(() => expect(getState().readOnly).toBe(true));
+    expect(c.isBusy()).toBe(true);
+    expect(agentEdit(target, [{ from: 0, to: 0, insert: "X" }])).toMatchObject({ ok: false, code: "closing" });
   });
 
   test("touching ranges and equal insertion points are fine (input order kept)", () => {

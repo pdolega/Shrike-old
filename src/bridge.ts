@@ -14,13 +14,22 @@ export interface Change {
   insert: string;
 }
 
-export type ApplyError = "wrong_document" | "stale_revision" | "out_of_range" | "overlapping_edits" | "closing";
+export type ApplyError =
+  | "closing"
+  | "busy"
+  | "invalid_arguments"
+  | "wrong_document"
+  | "stale_revision"
+  | "out_of_range"
+  | "overlapping_edits";
 export type ApplyResult = { ok: true; revision: number } | { ok: false; code: ApplyError; message: string };
 
-/** What the bridge edits: an EditorView, or anything else holding the current state. */
+/** What the bridge edits: an EditorView, or anything else holding the current state.
+ *  `isBusy`: true while a controller action (prompt, dialog, load, save) runs or is queued. */
 export interface EditTarget {
   readonly state: EditorState;
   dispatch(spec: TransactionSpec): void;
+  isBusy?(): boolean;
 }
 
 export const AGENT_USER_EVENT = "input.mcp";
@@ -50,7 +59,7 @@ const isHigh = (c: number) => c >= 0xd800 && c <= 0xdbff;
 const isLow = (c: number) => c >= 0xdc00 && c <= 0xdfff;
 
 function badOffset(state: EditorState, pos: number): boolean {
-  if (!Number.isInteger(pos) || pos < 0 || pos > state.doc.length) return true;
+  if (pos < 0 || pos > state.doc.length) return true;
   if (pos === 0 || pos === state.doc.length) return false;
   const pair = state.sliceDoc(pos - 1, pos + 1);
   return isHigh(pair.charCodeAt(0)) && isLow(pair.charCodeAt(1));
@@ -59,14 +68,22 @@ function badOffset(state: EditorState, pos: number): boolean {
 const fail = (code: ApplyError, message: string): ApplyResult => ({ ok: false, code, message });
 
 /** Validate everything against the current state; null = OK to dispatch. */
-function check(state: EditorState, documentId: string, revision: number, changes: readonly Change[]): ApplyResult | null {
+function check(target: EditTarget, documentId: string, revision: number, changes: readonly Change[]): ApplyResult | null {
+  const state = target.state;
   if (state.readOnly) return fail("closing", "the editor is frozen");
+  if (target.isBusy?.()) return fail("busy", "another action is in progress");
+  if (changes.length === 0) return fail("invalid_arguments", "no changes");
+  for (const [i, c] of changes.entries()) {
+    // Inserts must already be in the doc's form (doc.ts): `\n`-only, no BOM characters.
+    if (typeof c.insert !== "string") return fail("invalid_arguments", `change ${i}: insert is not a string`);
+    if (/[\r\uFEFF]/.test(c.insert)) return fail("invalid_arguments", `change ${i}: insert contains \\r or U+FEFF`);
+    if (!Number.isInteger(c.from) || !Number.isInteger(c.to)) return fail("invalid_arguments", `change ${i}: offsets must be integers`);
+  }
   const cur = getIdentity(state);
   if (documentId !== cur.id) return fail("wrong_document", "the open document was replaced since it was read");
   if (revision !== cur.revision) return fail("stale_revision", `document changed since revision ${revision}; current revision is ${cur.revision}`);
   let prevTo = 0;
   for (const [i, c] of changes.entries()) {
-    if (typeof c.insert !== "string") return fail("out_of_range", `change ${i}: insert is not a string`);
     if (badOffset(state, c.from) || badOffset(state, c.to) || c.from > c.to)
       return fail("out_of_range", `change ${i}: [${c.from}, ${c.to}) is not a range of the document (length ${state.doc.length})`);
     if (c.from < prevTo) return fail("overlapping_edits", `change ${i} starts before the previous one ends`);
@@ -84,8 +101,7 @@ export function applyChanges(
   changes: readonly Change[],
   effects?: readonly StateEffect<unknown>[],
 ): ApplyResult {
-  const state = target.state;
-  const err = check(state, documentId, revision, changes);
+  const err = check(target, documentId, revision, changes);
   if (err) return err;
   target.dispatch({
     changes: changes.map(({ from, to, insert }) => ({ from, to, insert })),
