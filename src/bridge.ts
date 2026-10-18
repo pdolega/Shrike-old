@@ -1,4 +1,4 @@
-import { StateField, type EditorState, type StateEffect, type TransactionSpec } from "@codemirror/state";
+import { ChangeSet, StateField, type EditorState, type StateEffect, type TransactionSpec } from "@codemirror/state";
 import { isolateHistory } from "@codemirror/commands";
 
 /** `id` is minted on New and Open; `revision` counts text changes (human or agent) under that id. */
@@ -80,17 +80,17 @@ function wellFormed(text: string): boolean {
 
 const fail = (code: ApplyError, message: string): ApplyResult => ({ ok: false, code, message });
 
-/** Validate everything against the current state; returns the changes sorted for dispatch, or the error. */
-function check(target: EditTarget, documentId: string, revision: number, changes: readonly Change[]): ApplyResult | Change[] {
+/** Validate everything against the current state; returns the change set to dispatch, or the error. */
+function check(target: EditTarget, documentId: string, revision: number, changes: readonly Change[]): ApplyResult | ChangeSet {
   const state = target.state;
   if (state.readOnly) return fail("closing", "the editor is frozen");
   if (target.isBusy()) return fail("busy", "another action is in progress");
   if (changes.length === 0) return fail("invalid_arguments", "no changes");
   for (const [i, c] of changes.entries()) {
-    // Inserts must already be in the doc's form (doc.ts): `\n`-only, no BOM characters.
-    // Defense in depth: #9 normalizes agent text (\r\n, \r → \n) before calling.
+    // Inserts must already be in the doc's form (doc.ts): `\n`-only. Defense in depth: #9
+    // normalizes agent text (\r\n, \r → \n) before calling.
     if (typeof c.insert !== "string") return fail("invalid_arguments", `change ${i}: insert is not a string`);
-    if (/[\r\uFEFF]/.test(c.insert)) return fail("invalid_arguments", `change ${i}: insert contains \\r or U+FEFF`);
+    if (c.insert.includes("\r")) return fail("invalid_arguments", `change ${i}: insert contains \\r`);
     if (!wellFormed(c.insert)) return fail("invalid_arguments", `change ${i}: insert has a lone surrogate`);
     if (!Number.isInteger(c.from) || !Number.isInteger(c.to)) return fail("invalid_arguments", `change ${i}: offsets must be integers`);
   }
@@ -106,7 +106,11 @@ function check(target: EditTarget, documentId: string, revision: number, changes
   for (let i = 1; i < sorted.length; i++)
     if (sorted[i].from < sorted[i - 1].to)
       return fail("overlapping_edits", `[${sorted[i - 1].from}, ${sorted[i - 1].to}) and [${sorted[i].from}, ${sorted[i].to}) overlap`);
-  return sorted;
+  const set = state.changes(sorted);
+  // A leading U+FEFF would be taken for a BOM on save/reopen (doc.ts); elsewhere it is plain text.
+  if (set.apply(state.doc).sliceString(0, 1) === "\uFEFF")
+    return fail("invalid_arguments", "the document would start with U+FEFF (read as a byte order mark)");
+  return set;
 }
 
 /** Apply `changes` (pre-edit coordinates, any order, touching allowed) plus `effects` as one
@@ -118,16 +122,15 @@ export function applyChanges(
   changes: readonly Change[],
   effects?: readonly StateEffect<unknown>[],
 ): ApplyResult {
-  const sorted = check(target, documentId, revision, changes);
-  if (!Array.isArray(sorted)) return sorted;
-  // Nothing to do (only empty inserts, no effects): no dispatch, so history isn't split.
-  // Effects alone don't isolate history either: there is no text change to keep apart.
-  const textChange = !target.state.changes(sorted).empty;
-  if (!effects?.length && !textChange) return { ok: true, revision };
+  const set = check(target, documentId, revision, changes);
+  if (!(set instanceof ChangeSet)) return set;
+  // No text change (only empty inserts): nothing to dispatch, not even effects (a mark over no
+  // change means nothing), so history isn't split and the revision stays.
+  if (set.empty) return { ok: true, revision };
   target.dispatch({
-    changes: sorted,
+    changes: set,
     effects: effects ? [...effects] : undefined,
-    annotations: textChange ? isolateHistory.of("full") : undefined,
+    annotations: isolateHistory.of("full"),
     userEvent: AGENT_USER_EVENT,
     scrollIntoView: false,
   });

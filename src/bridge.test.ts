@@ -203,7 +203,8 @@ describe("applyChanges", () => {
     ["no changes", []],
     ["CRLF in insert", [{ from: 0, to: 0, insert: "X\r\nY" }]],
     ["lone CR in insert", [{ from: 0, to: 0, insert: "\r" }]],
-    ["BOM in insert", [{ from: 0, to: 0, insert: "a\uFEFF" }]],
+    ["U+FEFF inserted at the start", [{ from: 0, to: 0, insert: "\uFEFFx" }]],
+    ["U+FEFF replacing the start", [{ from: 0, to: 2, insert: "\uFEFF" }]],
     ["CR in a later change", [{ from: 0, to: 0, insert: "ok" }, { from: 1, to: 1, insert: "\r" }]],
     ["lone high surrogate", [{ from: 0, to: 0, insert: "a\uD83D" }]],
     ["lone high surrogate before a letter", [{ from: 0, to: 0, insert: "\uD83Da" }]],
@@ -356,18 +357,52 @@ describe("applyChanges", () => {
     expect(text()).toBe("");
   });
 
-  test("no-op text change with effects still dispatches the effects", () => {
+  test("no-op text change with effects: ok, same revision, nothing dispatched (not even the effects)", () => {
     const mark = StateEffect.define<number>();
     const seen: number[] = [];
     const probe = StateField.define<null>({
       create: () => null,
       update: (v, tr) => (tr.effects.forEach((e) => e.is(mark) && seen.push(e.value as number)), v),
     });
-    const { target, type } = setup();
+    const { target, type, getState } = setup();
     type("ab");
     target.dispatch({ effects: StateEffect.appendConfig.of(probe) });
-    expect(agentEdit(target, [{ from: 1, to: 1, insert: "" }], [mark.of(3)]).ok).toBe(true);
-    expect(seen).toEqual([3]);
+    const before = getState();
+    const { revision } = getIdentity(before);
+    expect(agentEdit(target, [{ from: 1, to: 1, insert: "" }], [mark.of(3)])).toEqual({ ok: true, revision });
+    expect(seen).toEqual([]);
+    expect(getState()).toBe(before);
+  });
+
+  test("U+FEFF: allowed mid-text; rejected when deleting the text before a mid-doc U+FEFF", () => {
+    const { target, type, text, getState } = setup();
+    type("ab");
+    expect(agentEdit(target, [{ from: 1, to: 1, insert: "x\uFEFFy" }]).ok).toBe(true);
+    expect(agentEdit(target, [{ from: 0, to: 0, insert: "z\uFEFF" }]).ok).toBe(true);
+    expect(text()).toBe("z\uFEFFax\uFEFFyb");
+    const before = getState();
+    expect(agentEdit(target, [{ from: 0, to: 1, insert: "" }])).toMatchObject({ ok: false, code: "invalid_arguments" });
+    expect(getState()).toBe(before);
+  });
+
+  test.each([
+    ["shortening", { from: 1, to: 4, insert: "X" }, "aXefghi!"],
+    ["lengthening", { from: 1, to: 2, insert: "LONG" }, "aLONGcdefghi!"],
+  ] as const)("%s replacement plus a later edit in pre-edit coordinates; one-step undo/redo", async (_name, change, expected) => {
+    const { c, target, run, text, getState } = setup({ "/a.md": "abcdefghi" });
+    await c.openPath("/a.md");
+    const held = readDocument(getState());
+    expect(applyChanges(target, held.id, held.revision, [{ ...change }, { from: 9, to: 9, insert: "!" }])).toEqual({
+      ok: true,
+      revision: held.revision + 1,
+    });
+    expect(text()).toBe(expected);
+    expect(c.isDirty()).toBe(true);
+    run(undo);
+    expect(text()).toBe("abcdefghi");
+    expect(c.isDirty()).toBe(false);
+    run(redo);
+    expect(text()).toBe(expected);
   });
 
   test("touching ranges and equal insertion points are fine (input order kept)", () => {
