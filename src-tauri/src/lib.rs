@@ -52,6 +52,18 @@ fn should_terminate<R: Runtime>(app: &tauri::AppHandle<R>) -> terminate::Decisio
     app.state::<TerminateGuard>().should_terminate(has_window, &*app.state::<NativeHandle>().0)
 }
 
+/// A page is (re)loading — at launch, or wry's reload after a webview content-process crash: its
+/// quit listener and unsaved state are gone (#7), and its recovery snapshot is orphaned so the new
+/// page is offered it (#11).
+fn page_started<R: Runtime, M: Manager<R>>(m: &M) {
+    if let Some(native) = m.try_state::<NativeHandle>() {
+        m.state::<TerminateGuard>().page_unloaded(&*native.0);
+    }
+    if let Some(store) = m.try_state::<recovery::Store>() {
+        store.page_loaded();
+    }
+}
+
 /// Prints launch-to-editable time when SHRIKE_TIMING is set (one call at boot; never on keystrokes).
 #[tauri::command]
 fn mark_ready(state: tauri::State<Started>) {
@@ -116,9 +128,7 @@ pub fn run() {
         .menu(menu::build)
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started {
-                if let Some(native) = webview.try_state::<NativeHandle>() {
-                    webview.state::<TerminateGuard>().page_unloaded(&*native.0);
-                }
+                page_started(webview);
             }
         })
         .on_menu_event(|app, event| {
@@ -335,10 +345,30 @@ mod tests {
         .unwrap();
         store.commit(s.clone()).unwrap();
         s.id = "open-doc".into();
-        store.commit(s).unwrap();
+        store.commit(s).unwrap(); // the page's id (the planted one was discarded by this commit)
         ipc_test::invoke(b.manage(store), "quit_app", serde_json::json!({})).unwrap();
         assert_eq!(fake.calls(), ["exit"]);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn page_start_orphans_the_snapshot_and_reopens_recovery() {
+        let d = tempfile::tempdir().unwrap();
+        let app = mock_builder()
+            .manage(TerminateGuard::default())
+            .manage(recovery::Store::new(Some(d.path().to_path_buf())))
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let s: recovery::Snapshot = serde_json::from_value(serde_json::json!({
+            "id": "crashed", "generation": 1, "revision": 1, "text": "x",
+            "format": { "bom": false, "eol": "\n", "mixed": false }, "path": null, "baseline": null
+        }))
+        .unwrap();
+        let store = app.state::<recovery::Store>();
+        store.commit(s).unwrap();
+        assert!(store.newest().is_none());
+        page_started(&app);
+        assert_eq!(store.newest().unwrap().id, "crashed");
     }
 
     #[test]

@@ -56,6 +56,13 @@ export class Autosave {
     }
   }
 
+  /** Tick now (after any tick in progress) instead of at the pending timer. Never rejects. */
+  flush(): Promise<void> {
+    clearTimeout(this.timer);
+    this.fire();
+    return this.chain;
+  }
+
   /** Settles once every tick fired so far is done (tests). */
   idle(): Promise<void> {
     return this.chain;

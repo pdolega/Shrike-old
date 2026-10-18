@@ -33,6 +33,8 @@ export interface Snapshot extends Persisted {
  *  unless a newer one is on disk. */
 export interface Recovery {
   discard(id: string, highWater: number): Promise<void>;
+  /** Snapshot (or, if clean, drop) the current state now, after any snapshot in progress. */
+  flush?(): Promise<void>;
 }
 
 export interface Host {
@@ -159,6 +161,8 @@ export class DocumentController {
     } catch (e) {
       this.closing = false;
       this.editor.setEditable(true);
+      // Its snapshot was deleted at this generation: a new one makes the next tick re-commit.
+      this.editor.dispatch({ effects: metadataChanged.of(null) });
       throw e;
     }
     return true;
@@ -291,9 +295,13 @@ export class DocumentController {
         const { id, generation } = getPersisted(state);
         await this.release(id, generation);
         // Typed during the write: their snapshot (kept) may carry the old path/baseline, or they
-        // were undone back to the saved text. A newer generation makes the next tick re-commit
-        // with the new ones, or discard if clean.
-        if (this.persisted().generation > generation) this.editor.dispatch({ effects: metadataChanged.of(null) });
+        // were undone back to the saved text. Re-commit with the new ones (a newer generation), or
+        // discard if clean, before the save resolves: a crash right after must not recover into
+        // the old file.
+        if (this.persisted().generation > generation) {
+          this.editor.dispatch({ effects: metadataChanged.of(null) });
+          await this.recovery?.flush?.();
+        }
         return true;
       }
       const choice = await this.host.askExternalChange(displayName(path), written.status);
