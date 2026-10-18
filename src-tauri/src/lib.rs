@@ -85,17 +85,28 @@ commands![
     mark_ready,
 ];
 
-pub fn run() {
-    let started = Instant::now();
-    let grants = Grants::default();
-    let initial = std::env::args().skip(1).find(|a| !a.starts_with('-')).map(|a| grants.grant_launch(&a));
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
+/// The app's managed state (all but [`NativeHandle`], which needs the built app). Shared with a
+/// test so a command's state lookup can't fail only in the real app.
+fn manage_state<R: Runtime>(
+    builder: tauri::Builder<R>,
+    initial: Option<String>,
+    grants: Grants,
+    started: Instant,
+) -> tauri::Builder<R> {
+    builder
         .manage(InitialFile(Mutex::new(initial)))
         .manage(grants)
         .manage(prompt::Dialogs(Box::new(prompt::Sheet)))
         .manage(TerminateGuard::default())
         .manage(Started(started))
+}
+
+pub fn run() {
+    let started = Instant::now();
+    let grants = Grants::default();
+    let initial = std::env::args().skip(1).find(|a| !a.starts_with('-')).map(|a| grants.grant_launch(&a));
+    let app = manage_state(tauri::Builder::default(), initial, grants, started)
+        .plugin(tauri_plugin_dialog::init())
         .menu(menu::build)
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started {
@@ -220,13 +231,7 @@ mod tests {
     /// which reads the same list `handlers()` is built from. Quit commands: see below.
     #[test]
     fn commands_are_routed_through_handlers() {
-        let app = || {
-            mock_builder()
-                .manage(Grants::default())
-                .manage(InitialFile(Mutex::new(None)))
-                .manage(Started(Instant::now()))
-                .manage(TerminateGuard::default())
-        };
+        let app = || manage_state(mock_builder(), None, Grants::default(), Instant::now());
         // Missing arguments fail in argument parsing, after routing and before any I/O or panel.
         for cmd in ["read_file", "write_file", "pick_save_path", "ask_external_change"] {
             let err = ipc_test::invoke(app(), cmd, serde_json::json!({})).unwrap_err().to_string();
@@ -236,6 +241,19 @@ mod tests {
         assert_eq!(ipc_test::invoke(app(), "mark_ready", serde_json::json!({})).unwrap(), serde_json::Value::Null);
         let err = ipc_test::invoke(app(), "no_such_command", serde_json::json!({})).unwrap_err().to_string();
         assert!(err.contains("not found"), "{err}");
+    }
+
+    #[test]
+    fn production_state_resolves_for_every_command() {
+        let app = manage_state(mock_builder(), Some("/a.md".into()), Grants::default(), Instant::now())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        // The lookups the commands do (by type: a wrongly typed registration fails here).
+        assert!(app.try_state::<prompt::Dialogs>().is_some());
+        assert!(app.try_state::<Grants>().is_some());
+        assert!(app.try_state::<TerminateGuard>().is_some());
+        assert!(app.try_state::<Started>().is_some());
+        assert_eq!(app.state::<InitialFile>().0.lock().unwrap().as_deref(), Some("/a.md"));
     }
 
     /// App with the quit state, a fake native side, and (if `pending`) terminate request 1 waiting.
