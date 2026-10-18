@@ -65,6 +65,19 @@ function badOffset(state: EditorState, pos: number): boolean {
   return isHigh(pair.charCodeAt(0)) && isLow(pair.charCodeAt(1));
 }
 
+/** No lone surrogates (String.isWellFormed is ES2024; the build targets ES2022 / Safari 16). */
+function wellFormed(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (isLow(c)) return false;
+    if (isHigh(c)) {
+      if (!isLow(text.charCodeAt(i + 1))) return false;
+      i++;
+    }
+  }
+  return true;
+}
+
 const fail = (code: ApplyError, message: string): ApplyResult => ({ ok: false, code, message });
 
 /** Validate everything against the current state; returns the changes sorted for dispatch, or the error. */
@@ -78,6 +91,7 @@ function check(target: EditTarget, documentId: string, revision: number, changes
     // Defense in depth: #9 normalizes agent text (\r\n, \r → \n) before calling.
     if (typeof c.insert !== "string") return fail("invalid_arguments", `change ${i}: insert is not a string`);
     if (/[\r\uFEFF]/.test(c.insert)) return fail("invalid_arguments", `change ${i}: insert contains \\r or U+FEFF`);
+    if (!wellFormed(c.insert)) return fail("invalid_arguments", `change ${i}: insert has a lone surrogate`);
     if (!Number.isInteger(c.from) || !Number.isInteger(c.to)) return fail("invalid_arguments", `change ${i}: offsets must be integers`);
   }
   const cur = getIdentity(state);
@@ -107,11 +121,13 @@ export function applyChanges(
   const sorted = check(target, documentId, revision, changes);
   if (!Array.isArray(sorted)) return sorted;
   // Nothing to do (only empty inserts, no effects): no dispatch, so history isn't split.
-  if (!effects?.length && target.state.changes(sorted).empty) return { ok: true, revision };
+  // Effects alone don't isolate history either: there is no text change to keep apart.
+  const textChange = !target.state.changes(sorted).empty;
+  if (!effects?.length && !textChange) return { ok: true, revision };
   target.dispatch({
     changes: sorted,
     effects: effects ? [...effects] : undefined,
-    annotations: isolateHistory.of("full"),
+    annotations: textChange ? isolateHistory.of("full") : undefined,
     userEvent: AGENT_USER_EVENT,
     scrollIntoView: false,
   });
