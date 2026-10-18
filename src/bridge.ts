@@ -1,4 +1,4 @@
-import { ChangeSet, StateField, codePointAt, codePointSize, type EditorState, type StateEffect, type TransactionSpec } from "@codemirror/state";
+import { ChangeSet, StateEffect, StateField, codePointAt, codePointSize, type EditorState, type TransactionSpec } from "@codemirror/state";
 import { isolateHistory } from "@codemirror/commands";
 import { BOM } from "./doc";
 
@@ -6,6 +6,13 @@ import { BOM } from "./doc";
 export interface DocIdentity {
   id: string;
   revision: number;
+}
+
+/** Identity plus the #11 `generation`: bumps on any persisted change, text or sidecar payload
+ *  (#13), and orders recovery snapshots. `revision` bumps only on text changes, so a payload-only
+ *  change never makes an agent's revision stale. */
+export interface Persisted extends DocIdentity {
+  generation: number;
 }
 
 /** A replacement of `[from, to)` in UTF-16 offsets of the in-memory (`\n`-only, BOM-free) doc. */
@@ -42,12 +49,29 @@ const identityField = StateField.define<DocIdentity>({
   update: (v, tr) => (tr.docChanged ? { id: v.id, revision: v.revision + 1 } : v),
 });
 
-/** Extension for `createEditorState`. Default: a fresh document (new id, revision 0). Reload (#10)
- *  and recovery (#11) pass the kept id and a revision past the high-water mark. */
-export const documentIdentity = (init?: DocIdentity) => (init ? identityField.init(() => init) : identityField);
+/** #13 hook: the sidecar payload changed (dispatch it with the change). Bumps the generation,
+ *  not the revision, so the change is snapshotted without invalidating agents' revisions. */
+export const payloadChanged = StateEffect.define<null>();
+
+const generationField = StateField.define<number>({
+  create: () => 0,
+  update: (g, tr) => (tr.docChanged || tr.effects.some((e) => e.is(payloadChanged)) ? g + 1 : g),
+});
+
+/** Extension for `createEditorState`. Default: a fresh document (new id, revision and generation
+ *  0). Reload (#10) passes the kept id and values past the high-water; recovery (#11) the
+ *  snapshot's. */
+export const documentIdentity = (init?: Persisted) =>
+  init
+    ? [identityField.init(() => ({ id: init.id, revision: init.revision })), generationField.init(() => init.generation)]
+    : [identityField, generationField];
 
 export function getIdentity(state: EditorState): DocIdentity {
   return state.field(identityField);
+}
+
+export function getPersisted(state: EditorState): Persisted {
+  return { ...state.field(identityField), generation: state.field(generationField) };
 }
 
 export function readDocument(state: EditorState): DocIdentity & { text: string } {

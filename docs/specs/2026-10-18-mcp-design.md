@@ -558,7 +558,7 @@ Semantics:
   — exactly one undo step that never merges with human typing (#8).
 - Dirty against the last save like any edit: title gets `•`, and the existing guards (⌘W, ⌘Q, red
   close, New, Open, Finder open; Dock quit once #7 lands) prompt as for typed text. #11 snapshots
-  it once #11 lands.
+  it like typed text (crash recovery).
 - User selection is mapped through the change (CodeMirror default); the view does not scroll.
 - **Agent edits are visible until saved** (ruling: direct apply stays, but never silently):
   - Marks live in a CodeMirror `StateField` of `{id, ranges}` entries; each range is
