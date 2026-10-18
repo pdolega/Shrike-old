@@ -12,13 +12,13 @@ function setup(guard: (exit: () => Promise<void>) => Promise<boolean>) {
 test("approved → quit_app only (no request: ⌘Q / close button)", async () => {
   const { quit, calls } = setup(async (exit) => (await exit(), true));
   await quit();
-  expect(calls).toEqual([["quit_app", { request: null }]]);
+  expect(calls).toEqual([["quit_app", undefined]]);
 });
 
-test("approved terminate request → quit_app answers its id", async () => {
+test("approved terminate request → quit_app (Rust answers whatever request waits)", async () => {
   const { quit, calls } = setup(async (exit) => (await exit(), true));
   await quit(7);
-  expect(calls).toEqual([["quit_app", { request: 7 }]]);
+  expect(calls).toEqual([["quit_app", undefined]]);
 });
 
 test("cancelled or failed save (guard resolves false) → quit_cancelled with the id", async () => {
@@ -53,7 +53,7 @@ test("quits requested while one runs join it: one prompt, one reply carrying the
   expect(calls[1]).toEqual(["quit_cancelled", { request: null }]);
 });
 
-test("request joining before exit is answered by quit_app", async () => {
+test("request joining an approved run → quit_app only, never quit_cancelled", async () => {
   let approve!: () => void;
   const { quit, calls } = setup(async (exit) => {
     await new Promise<void>((r) => (approve = r));
@@ -64,5 +64,5 @@ test("request joining before exit is answered by quit_app", async () => {
   void quit(9);
   approve();
   await first;
-  expect(calls).toEqual([["quit_app", { request: 9 }]]);
+  expect(calls).toEqual([["quit_app", undefined]]);
 });
