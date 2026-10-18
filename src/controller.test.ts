@@ -508,6 +508,33 @@ describe("external changes (#10)", () => {
     expect(getIdentity(ctx.getState()).revision).toBe(revision + 3);
   });
 
+  test("a #11-style store fed by discarded() refuses a pre-Reload snapshot and accepts a post-Reload one", async () => {
+    // Stand-in for #11: one snapshot per id; writes at or below the recorded high-water are stale.
+    const highWater = new Map<string, number>();
+    const snapshots = new Map<string, { revision: number; text: string }>();
+    const store = {
+      discarded: (id: string, hw: number) => void (highWater.set(id, hw), snapshots.delete(id)),
+      write(id: string, revision: number, text: string): boolean {
+        if (revision <= (highWater.get(id) ?? -1)) return false;
+        snapshots.set(id, { revision, text });
+        return true;
+      },
+    };
+    const ctx = await opened({ external: "reload", recovery: store });
+    const pre = getIdentity(ctx.getState());
+    expect(store.write(pre.id, pre.revision, ctx.text())).toBe(true);
+    ctx.external("/a.md", "theirs");
+    await ctx.c.save();
+    expect(snapshots.has(pre.id)).toBe(false); // deleted on discard
+    // A snapshot of the pre-Reload buffer that was in flight lands late: refused.
+    expect(store.write(pre.id, pre.revision, "Ax")).toBe(false);
+    ctx.type("!");
+    const post = getIdentity(ctx.getState());
+    expect(post.id).toBe(pre.id);
+    expect(store.write(post.id, post.revision, ctx.text())).toBe(true);
+    expect(snapshots.get(pre.id)).toEqual({ revision: post.revision, text: "theirs!" });
+  });
+
   test("Save As to another path doesn't check, and becomes the new baseline", async () => {
     const { c, host, files, type, external } = await opened({ savePath: "/b.md" });
     external("/a.md", "theirs");

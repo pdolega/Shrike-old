@@ -1,7 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager, Runtime, Window};
@@ -35,11 +35,11 @@ pub enum Conflict {
     Deleted,
 }
 
-/// What a save did. `Saved`: the document's new path and its baseline.
+/// What a save did. `Saved`: the document's new path (as the frontend stores it) and its baseline.
 #[derive(Serialize, Debug, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum Written {
-    Saved { path: PathBuf, baseline: String },
+    Saved { path: String, baseline: String },
     Changed,
     Deleted,
 }
@@ -57,11 +57,29 @@ fn conflict(target: &Path, expected: &str) -> std::io::Result<Option<Conflict>> 
 /// Atomic write to exactly `target`, resolving nothing: unique temp file in its directory, fsync,
 /// rename over it, keeping its permissions. The rename replaces whatever directory entry is there
 /// (a symlink swapped in after the check is replaced, never followed). With `expected`, the entry
-/// at `target` is compared with that baseline just before the rename, and a mismatch writes
-/// nothing. Returns the written file's identity and baseline (of the renamed file itself, so our
-/// own save never looks like an external change).
+/// at `target` is compared with that baseline first (so a changed file prompts even if it is now
+/// read-only: Reload still works) and again just before the rename; a mismatch writes nothing.
+/// Residual: a change between that last check and the rename is overwritten (closing it needs
+/// locking; out of scope). Returns the written file's identity and baseline.
 fn write_at(target: &Path, contents: &str, expected: Option<&str>) -> Result<Result<(FileId, String), Conflict>, String> {
+    write_at_racing(target, contents, expected, || {})
+}
+
+/// [`write_at`], with `racer` run once the temp file is ready (tests: a change landing mid-save).
+fn write_at_racing(
+    target: &Path,
+    contents: &str,
+    expected: Option<&str>,
+    racer: impl FnOnce(),
+) -> Result<Result<(FileId, String), Conflict>, String> {
     let fail = |e: std::io::Error| format!("Could not save {}: {e}", target.display());
+    let check = || match expected {
+        Some(expected) => conflict(target, expected).map_err(fail),
+        None => Ok(None),
+    };
+    if let Some(c) = check()? {
+        return Ok(Err(c));
+    }
     let existing = fs::symlink_metadata(target).ok();
     // Rename only needs a writable folder, so respect the file's own read-only bit explicitly.
     if existing.as_ref().is_some_and(|m| m.permissions().readonly()) {
@@ -81,13 +99,14 @@ fn write_at(target: &Path, contents: &str, expected: Option<&str>) -> Result<Res
         }
     };
     tmp.as_file().set_permissions(perms).map_err(fail)?;
-    if let Some(expected) = expected {
-        if let Some(c) = conflict(target, expected).map_err(fail)? {
-            return Ok(Err(c)); // the temp file is removed on drop
-        }
+    // The temp file's own state, before the rename (which keeps dev/ino/mtime/size): stat after it
+    // could absorb an in-place write landing right after our rename into the next save's baseline.
+    let meta = tmp.as_file().metadata().map_err(fail)?;
+    racer();
+    if let Some(c) = check()? {
+        return Ok(Err(c)); // the temp file is removed on drop
     }
-    let file = tmp.persist(target).map_err(|e| fail(e.error))?;
-    let meta = file.metadata().map_err(fail)?;
+    tmp.persist(target).map_err(|e| fail(e.error))?;
     Ok(Ok(((meta.dev(), meta.ino()), baseline(&meta))))
 }
 
@@ -130,7 +149,10 @@ pub fn load_granted(grants: &Grants, path: &Path) -> Result<Loaded, String> {
 pub fn save_granted(grants: &Grants, path: &Path, contents: &str, expected: Option<&str>) -> Result<Written, String> {
     let checked = grants.check(path, Op::Write)?;
     Ok(match write_checked(&checked, contents, expected)? {
-        Ok((id, baseline)) => Written::Saved { path: grants.grant_written(&checked.path, id), baseline },
+        Ok((id, baseline)) => {
+            let path = grants.grant_written(&checked.path, id).to_string_lossy().into_owned();
+            Written::Saved { path, baseline }
+        }
         Err(Conflict::Changed) => Written::Changed,
         Err(Conflict::Deleted) => Written::Deleted,
     })
@@ -144,9 +166,9 @@ pub fn read_granted(grants: &Grants, path: &Path) -> Result<String, String> {
 
 /// Test shorthand: unchecked [`save_granted`], returning the document's new path.
 #[cfg(test)]
-pub fn write_granted(grants: &Grants, path: &Path, contents: &str) -> Result<PathBuf, String> {
+pub fn write_granted(grants: &Grants, path: &Path, contents: &str) -> Result<std::path::PathBuf, String> {
     match save_granted(grants, path, contents, None)? {
-        Written::Saved { path, .. } => Ok(path),
+        Written::Saved { path, .. } => Ok(path.into()),
         other => panic!("unchecked save reported {other:?}"),
     }
 }
@@ -521,6 +543,86 @@ mod tests {
         assert_eq!(b, baseline(&fs::metadata(&p).unwrap()));
     }
 
+    #[test]
+    fn sub_second_mtime_change_is_a_conflict() {
+        let (_d, dir) = dir();
+        let p = dir.join("a.md");
+        let (g, _) = loaded(&p, "old");
+        let second = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        // Same inode, size and second: only the nanoseconds differ.
+        fs::File::options().write(true).open(&p).unwrap().set_modified(second + std::time::Duration::from_millis(100)).unwrap();
+        let before = fs::metadata(&p).unwrap();
+        let b = load_granted(&g, &p).unwrap().baseline;
+        fs::write(&p, "NEW").unwrap();
+        fs::File::options().write(true).open(&p).unwrap().set_modified(second + std::time::Duration::from_millis(200)).unwrap();
+        let after = fs::metadata(&p).unwrap();
+        assert_eq!(
+            (before.dev(), before.ino(), before.mtime(), before.size()),
+            (after.dev(), after.ino(), after.mtime(), after.size())
+        );
+        assert_ne!(before.mtime_nsec(), after.mtime_nsec());
+        assert_eq!(save_granted(&g, &p, "mine", Some(&b)).unwrap(), Written::Changed);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "NEW");
+    }
+
+    #[test]
+    fn changed_file_now_read_only_is_a_conflict_not_a_read_only_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, dir) = dir();
+        let p = dir.join("a.md");
+        let (g, b) = loaded(&p, "old");
+        let other = dir.join("other.md");
+        fs::write(&other, "external replacement").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::rename(&other, &p).unwrap();
+        // Reload is viable even though Overwrite would fail.
+        assert_eq!(load_granted(&g, &p).unwrap().text, "external replacement");
+        let actual = save_granted(&g, &p, "mine", Some(&b));
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(actual.unwrap(), Written::Changed);
+    }
+
+    #[test]
+    fn unchanged_read_only_file_is_still_a_read_only_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, dir) = dir();
+        let p = dir.join("a.md");
+        fs::write(&p, "old").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o444)).unwrap();
+        let g = granting(&p);
+        let b = load_granted(&g, &p).unwrap().baseline;
+        let err = save_granted(&g, &p, "mine", Some(&b)).unwrap_err();
+        assert!(err.contains("read-only"), "{err}");
+        assert_eq!(fs::read_to_string(&p).unwrap(), "old");
+    }
+
+    #[test]
+    fn in_place_write_right_after_our_save_is_detected() {
+        let (_d, dir) = dir();
+        let p = dir.join("a.md");
+        let (g, b) = loaded(&p, "old");
+        let b2 = saved_baseline(save_granted(&g, &p, "new", Some(&b)).unwrap());
+        assert_eq!(b2, baseline(&fs::metadata(&p).unwrap()), "the rename keeps what the temp file had");
+        // Same size, in place, a moment later (mtime forced apart: the clock may not have ticked).
+        let f = OpenOptions::new().write(true).open(&p).unwrap();
+        (&f).write_all(b"NEW").unwrap();
+        f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+        drop(f);
+        assert_eq!(save_granted(&g, &p, "mine", Some(&b2)).unwrap(), Written::Changed);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "NEW");
+    }
+
+    #[test]
+    fn change_landing_while_saving_is_a_conflict() {
+        let (_d, dir) = dir();
+        let p = dir.join("a.md");
+        let (_g, b) = loaded(&p, "old");
+        let racer = || fs::write(&p, "external").unwrap();
+        assert_eq!(write_at_racing(&p, "mine", Some(&b), racer).unwrap(), Err(Conflict::Changed));
+        assert_eq!(fs::read_to_string(&p).unwrap(), "external");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "temp file removed");
+    }
+
     // --- The real commands, over Tauri's mock IPC, with the app's own handler table. ---
 
     fn invoke(grants: Grants, cmd: &str, body: serde_json::Value) -> Result<serde_json::Value, serde_json::Value> {
@@ -551,9 +653,12 @@ mod tests {
         assert!(err.to_string().contains("no access"), "{err}");
         assert_eq!(fs::read_to_string(&real).unwrap(), "old");
         let ok = invoke(granting(&link), "write_file", body).unwrap();
-        assert_eq!(ok["status"], "saved");
-        assert_eq!(ok["path"], real.to_string_lossy().as_ref());
-        assert_eq!(ok["baseline"], baseline(&fs::metadata(&real).unwrap()));
+        let want = serde_json::json!({
+            "status": "saved",
+            "path": real.to_string_lossy(),
+            "baseline": baseline(&fs::metadata(&real).unwrap()),
+        });
+        assert_eq!(ok, want); // exactly this shape: path a plain string
         assert_eq!(fs::read_to_string(&real).unwrap(), "new");
     }
 
