@@ -1,0 +1,98 @@
+import { StateField, type EditorState, type StateEffect, type TransactionSpec } from "@codemirror/state";
+import { isolateHistory } from "@codemirror/commands";
+
+/** `id` is minted on New and Open; `revision` counts text changes (human or agent) under that id. */
+export interface DocIdentity {
+  id: string;
+  revision: number;
+}
+
+/** A replacement of `[from, to)` in UTF-16 offsets of the in-memory (`\n`-only, BOM-free) doc. */
+export interface Change {
+  from: number;
+  to: number;
+  insert: string;
+}
+
+export type ApplyError = "wrong_document" | "stale_revision" | "out_of_range" | "overlapping_edits" | "closing";
+export type ApplyResult = { ok: true; revision: number } | { ok: false; code: ApplyError; message: string };
+
+/** What the bridge edits: an EditorView, or anything else holding the current state. */
+export interface EditTarget {
+  readonly state: EditorState;
+  dispatch(spec: TransactionSpec): void;
+}
+
+export const AGENT_USER_EVENT = "input.mcp";
+
+export const newDocumentId = (): string => crypto.randomUUID();
+
+// Lives in the editor state, so the revision moves with the doc in the same transaction:
+// nothing runs on the keystroke path beyond this field's update.
+const identityField = StateField.define<DocIdentity>({
+  create: () => ({ id: newDocumentId(), revision: 0 }),
+  update: (v, tr) => (tr.docChanged ? { id: v.id, revision: v.revision + 1 } : v),
+});
+
+/** Extension for `createEditorState`. Default: a fresh document (new id, revision 0). Reload (#10)
+ *  and recovery (#11) pass the kept id and a revision past the high-water mark. */
+export const documentIdentity = (init?: DocIdentity) => (init ? identityField.init(() => init) : identityField);
+
+export function getIdentity(state: EditorState): DocIdentity {
+  return state.field(identityField);
+}
+
+export function readDocument(state: EditorState): DocIdentity & { text: string } {
+  return { ...getIdentity(state), text: state.doc.toString() };
+}
+
+const isHigh = (c: number) => c >= 0xd800 && c <= 0xdbff;
+const isLow = (c: number) => c >= 0xdc00 && c <= 0xdfff;
+
+function badOffset(state: EditorState, pos: number): boolean {
+  if (!Number.isInteger(pos) || pos < 0 || pos > state.doc.length) return true;
+  if (pos === 0 || pos === state.doc.length) return false;
+  const pair = state.sliceDoc(pos - 1, pos + 1);
+  return isHigh(pair.charCodeAt(0)) && isLow(pair.charCodeAt(1));
+}
+
+const fail = (code: ApplyError, message: string): ApplyResult => ({ ok: false, code, message });
+
+/** Validate everything against the current state; null = OK to dispatch. */
+function check(state: EditorState, documentId: string, revision: number, changes: readonly Change[]): ApplyResult | null {
+  if (state.readOnly) return fail("closing", "the editor is frozen");
+  const cur = getIdentity(state);
+  if (documentId !== cur.id) return fail("wrong_document", "the open document was replaced since it was read");
+  if (revision !== cur.revision) return fail("stale_revision", `document changed since revision ${revision}; current revision is ${cur.revision}`);
+  let prevTo = 0;
+  for (const [i, c] of changes.entries()) {
+    if (typeof c.insert !== "string") return fail("out_of_range", `change ${i}: insert is not a string`);
+    if (badOffset(state, c.from) || badOffset(state, c.to) || c.from > c.to)
+      return fail("out_of_range", `change ${i}: [${c.from}, ${c.to}) is not a range of the document (length ${state.doc.length})`);
+    if (c.from < prevTo) return fail("overlapping_edits", `change ${i} starts before the previous one ends`);
+    prevTo = c.to;
+  }
+  return null;
+}
+
+/** Apply `changes` (pre-edit coordinates, ascending, touching allowed) plus `effects` as one
+ *  transaction and one undo step that never merges with human edits. Any failure: no mutation. */
+export function applyChanges(
+  target: EditTarget,
+  documentId: string,
+  revision: number,
+  changes: readonly Change[],
+  effects?: readonly StateEffect<unknown>[],
+): ApplyResult {
+  const state = target.state;
+  const err = check(state, documentId, revision, changes);
+  if (err) return err;
+  target.dispatch({
+    changes: changes.map(({ from, to, insert }) => ({ from, to, insert })),
+    effects: effects ? [...effects] : undefined,
+    annotations: isolateHistory.of("full"),
+    userEvent: AGENT_USER_EVENT,
+    scrollIntoView: false,
+  });
+  return { ok: true, revision: getIdentity(target.state).revision };
+}

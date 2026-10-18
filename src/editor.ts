@@ -5,6 +5,7 @@ import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { tags as t } from "@lezer/highlight";
 import { livePreview } from "./livePreview";
+import { documentIdentity, type DocIdentity } from "./bridge";
 
 export type ViewMode = "rendered" | "source";
 
@@ -34,10 +35,12 @@ export const editorKeymap: readonly KeyBinding[] = [
 const editableExtension = (on: boolean): Extension =>
   on ? [] : [EditorView.editable.of(false), EditorState.readOnly.of(true), EditorState.changeFilter.of(() => false)];
 
-export function createEditorState(text: string, mode: ViewMode, onDocChanged?: () => void): EditorState {
+/** `identity` omitted = a new document (fresh id, revision 0). */
+export function createEditorState(text: string, mode: ViewMode, onDocChanged?: () => void, identity?: DocIdentity): EditorState {
   return EditorState.create({
     doc: text,
     extensions: [
+      documentIdentity(identity),
       history(),
       keymap.of(editorKeymap),
       EditorView.lineWrapping,

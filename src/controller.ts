@@ -104,6 +104,8 @@ export class DocumentController {
     return true;
   }, true);
 
+  /** New and Open: a fresh state, so a fresh document id (bridge.ts); agents holding the old id
+   *  get `wrong_document`. Reload (#10) must instead pass the kept identity to createEditorState. */
   private load(text: string, format: FileFormat, path: string | null): void {
     const mode = getMode(this.editor.getState());
     this.editor.setState(createEditorState(text, mode, this.onDocChanged));
