@@ -809,3 +809,19 @@ describe("failed quit (round 2)", () => {
     expect(await launch(disk).c.recover()).toBe(true);
   });
 });
+
+test("a second instance (store unavailable) logs once and keeps typing snapshots-free", async () => {
+  const disk = new Disk();
+  const run = launch(disk);
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const commit = vi.spyOn(run.store, "commit").mockResolvedValue("unavailable");
+  try {
+    run.type("a");
+    await run.tick();
+    run.type("b");
+    await run.tick();
+    expect(commit).toHaveBeenCalledTimes(2);
+    expect(warn).toHaveBeenCalledOnce();
+    expect(disk.snapshots.size).toBe(0);
+  } finally { warn.mockRestore(); }
+});
