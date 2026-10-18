@@ -44,6 +44,14 @@ fn quit_guard_ready(guard: tauri::State<TerminateGuard>) {
     guard.set_ready();
 }
 
+/// Answers `applicationShouldTerminate:` (Dock → Quit, logout, AppleScript quit): the guard
+/// decides, deferring only while the window is open.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn should_terminate<R: Runtime>(app: &tauri::AppHandle<R>) -> terminate::Decision {
+    let has_window = !app.webview_windows().is_empty();
+    app.state::<TerminateGuard>().should_terminate(has_window, &*app.state::<NativeHandle>().0)
+}
+
 /// Prints launch-to-editable time when SHRIKE_TIMING is set (one call at boot; never on keystrokes).
 #[tauri::command]
 fn mark_ready(state: tauri::State<Started>) {
@@ -109,10 +117,7 @@ pub fn run() {
     #[cfg(target_os = "macos")]
     {
         let handle = app.handle().clone();
-        terminate::macos::install(move || {
-            let has_window = !handle.webview_windows().is_empty();
-            handle.state::<TerminateGuard>().should_terminate(has_window, &*handle.state::<NativeHandle>().0)
-        });
+        terminate::macos::install(move || should_terminate(&handle));
     }
 
     app.run(|app, event| match event {
@@ -274,5 +279,24 @@ mod tests {
         assert_eq!(guard.should_terminate(true, &fake), terminate::Decision::Now);
         ipc_test::invoke(b, "quit_guard_ready", serde_json::json!({})).unwrap();
         assert_eq!(guard.should_terminate(true, &fake), terminate::Decision::Later);
+    }
+
+    #[test]
+    fn terminate_hook_defers_with_a_window_and_terminates_now_without() {
+        use tauri::Listener;
+        let app = mock_builder()
+            .manage(TerminateGuard::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        app.manage(NativeHandle(Box::new(terminate::AppNative::new(app.handle().clone()))));
+        app.state::<TerminateGuard>().set_ready();
+        let emitted = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = emitted.clone();
+        app.listen("quit-request", move |e| seen.lock().unwrap().push(e.payload().to_owned()));
+        assert_eq!(should_terminate(app.handle()), terminate::Decision::Now, "no window");
+        assert!(emitted.lock().unwrap().is_empty());
+        tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+        assert_eq!(should_terminate(app.handle()), terminate::Decision::Later, "window open");
+        assert_eq!(*emitted.lock().unwrap(), ["1"]);
     }
 }
