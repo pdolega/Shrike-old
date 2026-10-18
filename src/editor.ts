@@ -5,7 +5,7 @@ import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { tags as t } from "@lezer/highlight";
 import { livePreview } from "./livePreview";
-import { documentIdentity, getPersisted, type Persisted } from "./bridge";
+import { documentIdentity, getGeneration, type Persisted } from "./bridge";
 
 export type ViewMode = "rendered" | "source";
 
@@ -37,7 +37,7 @@ const editableExtension = (on: boolean): Extension =>
 
 /** A transaction made a persisted change (text or #13 payload): the generation moved. */
 export const persistedChange = (u: { state: EditorState; startState: EditorState }): boolean =>
-  getPersisted(u.state).generation !== getPersisted(u.startState).generation;
+  getGeneration(u.state) !== getGeneration(u.startState);
 
 /** `identity` omitted = a new document (fresh id, revision 0). `onDocChanged`: after any
  *  persisted change (text or payload). */

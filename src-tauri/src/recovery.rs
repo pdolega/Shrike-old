@@ -120,6 +120,7 @@ struct Entry {
 /// A snapshot written to its temp file, not yet renamed into place.
 struct Prepared {
     id: String,
+    file: PathBuf,
     generation: u64,
     /// Page epoch when the commit was requested.
     epoch: u64,
@@ -161,10 +162,9 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Only the header fields a decision needs; the rest of the file is skipped.
+/// The one field [`Store::entry`] needs; the rest of the file is skipped.
 #[derive(Deserialize)]
 struct Header {
-    version: u32,
     generation: u64,
 }
 
@@ -265,7 +265,7 @@ impl Store {
 
     /// The slow half, outside the lock: serialize and write a temp file in the recovery dir.
     fn prepare(&self, mut s: Snapshot, epoch: u64) -> Result<Prepared, String> {
-        self.file(&s.id)?;
+        let file = self.file(&s.id)?;
         let dir = self.dir()?;
         let fail = |e: io::Error| format!("Could not write recovery snapshot: {e}");
         fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(fail)?;
@@ -278,23 +278,23 @@ impl Store {
         let mut tmp = tempfile::Builder::new().prefix(TEMP_PREFIX).tempfile_in(dir).map_err(fail)?;
         tmp.write_all(&bytes).map_err(fail)?;
         tmp.as_file().sync_all().map_err(fail)?;
-        Ok(Prepared { id: s.id, generation: s.generation, epoch, tmp })
+        Ok(Prepared { id: s.id, file, generation: s.generation, epoch, tmp })
     }
 
     /// The decision and the rename, under the lock. A dropped commit's temp file is removed.
     fn finish(&self, p: Prepared) -> Result<Committed, String> {
-        let file = self.file(&p.id)?;
+        let file = &p.file;
         let mut map = self.entries();
         // Closed, or the page that asked has reloaded since: the temp file is removed on drop.
         if self.closed.load(Ordering::SeqCst) || p.epoch != self.epoch() {
             return Ok(Committed::Stale);
         }
-        let e = Self::entry(&mut map, &p.id, &file);
+        let e = Self::entry(&mut map, &p.id, file);
         let above = |mark: Option<u64>| mark.is_none_or(|m| p.generation > m);
         if !above(e.high_water) || !above(e.on_disk) {
             return Ok(Committed::Stale);
         }
-        p.tmp.persist(&file).map_err(|e| format!("Could not write recovery snapshot: {}", e.error))?;
+        p.tmp.persist(file).map_err(|e| format!("Could not write recovery snapshot: {}", e.error))?;
         e.on_disk = Some(p.generation);
         e.live = true;
         e.orphaned = false;
@@ -338,39 +338,35 @@ impl Store {
     /// The user recovered `id` into the current page: it is that page's (a reload orphans and
     /// re-offers it) even before its first commit. Nothing is deleted; if the page already owns
     /// another id (it typed before the prompt), that stays the owner until the page commits.
-    pub fn adopt(&self, id: &str) -> Result<(), String> {
-        let file = self.file(id)?;
+    /// `generation`: the snapshot's, as just read (an id not seen yet isn't read again).
+    pub fn adopt(&self, id: &str, generation: u64) -> Result<(), String> {
+        self.file(id)?;
         let mut map = self.entries();
         if map.values().any(|e| e.owned) {
             return Ok(());
         }
         // Its `orphaned` flag stays: this page was offered already, and a reload sets it anyway.
-        Self::entry(&mut map, id, &file).owned = true;
+        map.entry(id.to_owned()).or_insert_with(|| Entry { on_disk: Some(generation), ..Entry::default() }).owned = true;
         Ok(())
     }
 
     /// Quitting was approved: delete the current page's snapshot (its document was saved or
-    /// discarded, and the frontend deleted it already; this catches an id the page planted) and drop
-    /// all later commits. Under the lock, so a commit can't land in between. Orphaned snapshots
-    /// (an earlier page's, not recovered) are kept for the next launch.
+    /// discarded; the frontend normally deleted it already) and drop all later commits. Under the
+    /// lock, so a commit can't land in between. Orphaned snapshots (an earlier page's, not
+    /// recovered) are kept for the next launch.
     pub fn close(&self) {
         let mut map = self.entries();
         self.closed.store(true, Ordering::SeqCst);
-        for (id, e) in map.iter_mut() {
-            if e.owned && e.on_disk.is_some() {
-                if let Ok(file) = self.file(id) {
-                    if fs::remove_file(file).is_ok() {
-                        e.on_disk = None;
-                    }
-                }
+        for (id, e) in map.iter_mut().filter(|(_, e)| e.owned) {
+            if let Ok(file) = self.file(id) {
+                let _ = Self::release(e, &file, u64::MAX, true);
             }
         }
     }
 
-    /// A page is (re)loading: the previous page's id is orphaned, and the new page may be offered
-    /// recovery again.
-    /// The new page is offered recovery again only if this orphaned something (and then only
-    /// orphans: earlier runs' snapshots are offered once per process).
+    /// A page is (re)loading: the previous page's id is orphaned. The new page is offered recovery
+    /// again only if this orphaned something (and then only orphans: earlier runs' snapshots are
+    /// offered once per process).
     pub fn page_loaded(&self) {
         let mut map = self.entries();
         self.epoch.fetch_add(1, Ordering::SeqCst);
@@ -389,16 +385,12 @@ impl Store {
     /// already; the newest snapshot not committed by this run (or orphaned) the first time per
     /// process, then only this run's orphans.
     pub fn offer(&self) -> Option<Snapshot> {
-        if !self.primary() || !self.claim_offer() {
+        // Once per page.
+        if !self.primary() || self.offered.swap(true, Ordering::SeqCst) {
             return None;
         }
         let orphans_only = self.earlier_offered.swap(true, Ordering::SeqCst);
         self.newest_where(orphans_only)
-    }
-
-    /// True the first time only: recovery is offered once per page.
-    fn claim_offer(&self) -> bool {
-        !self.offered.swap(true, Ordering::SeqCst)
     }
 
     /// The newest readable snapshot of the current format not committed by this run (or orphaned).
@@ -424,11 +416,9 @@ impl Store {
                 continue;
             }
             let Ok(bytes) = fs::read(entry.path()) else { continue };
-            if !serde_json::from_slice::<Header>(&bytes).is_ok_and(|h| h.version == VERSION) {
-                continue;
-            }
+            // `version` defaults to 0 when missing: only this format's files are read.
             let Ok(s) = serde_json::from_slice::<Snapshot>(&bytes) else { continue };
-            if s.id != id {
+            if s.version != VERSION || s.id != id {
                 continue;
             }
             if best.as_ref().is_none_or(|b| (s.saved_at, s.generation) > (b.saved_at, b.generation)) {
@@ -474,12 +464,14 @@ fn text(s: &Snapshot) -> (String, String) {
 }
 
 /// Acts on the user's choice. Recover: the original path is granted again (the user chose this
-/// document) and returned in canonical form; the snapshot stays on disk until saved or discarded.
-fn resolve(store: &Store, grants: &Grants, mut s: Snapshot, choice: Choice) -> Result<Option<Snapshot>, String> {
+/// document); the snapshot stays on disk until saved or discarded.
+fn resolve(store: &Store, grants: &Grants, s: Snapshot, choice: Choice) -> Result<Option<Snapshot>, String> {
     match choice {
         Choice::Recover => {
-            store.adopt(&s.id)?;
-            s.path = s.path.map(|p| grants.grant_recovered(&p));
+            store.adopt(&s.id, s.generation)?;
+            if let Some(p) = &s.path {
+                grants.grant_recovered(Path::new(p));
+            }
             Ok(Some(s))
         }
         Choice::Discard => store.discard(&s.id, s.generation).map(|()| None),
@@ -497,21 +489,16 @@ pub async fn recovery_commit<R: Runtime>(app: AppHandle<R>, snapshot: Snapshot) 
             return Err(format!("Recovery snapshot refused: no access to {p}."));
         }
     }
-    let job = commit_job(&app.state::<Store>(), snapshot);
+    // The epoch of the page asking, taken before any wait: if it reloads before the write runs,
+    // the write is the old page's (and dropped).
+    let epoch = app.state::<Store>().epoch();
     tauri::async_runtime::spawn_blocking(move || {
         let store = app.state::<Store>();
         store.before_job();
-        job(&store)
+        store.commit_at(snapshot, epoch)
     })
         .await
         .map_err(|e| format!("Could not write recovery snapshot: {e}"))?
-}
-
-/// A commit for the page asking now: the epoch is taken here, before any wait, so if the page
-/// reloads before the write runs, the write is the old page's.
-fn commit_job(store: &Store, snapshot: Snapshot) -> impl FnOnce(&Store) -> Result<Committed, String> {
-    let epoch = store.epoch();
-    move |store| store.commit_at(snapshot, epoch)
 }
 
 #[tauri::command]
@@ -544,7 +531,7 @@ pub fn store_dir_for<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::prompt::{Dialog, Parent, Shown};
     use std::os::unix::fs::MetadataExt;
@@ -552,7 +539,7 @@ mod tests {
 
     const ID: &str = "0b9e2b4c-6d1f-4c8e-9a51-2f0d6c1e7a33";
 
-    fn snap(id: &str, generation: u64, text: &str) -> Snapshot {
+    pub(crate) fn snap(id: &str, generation: u64, text: &str) -> Snapshot {
         Snapshot {
             version: 0,
             id: id.into(),
@@ -991,15 +978,6 @@ mod tests {
     }
 
     #[test]
-    fn commit_job_belongs_to_the_page_that_made_it() {
-        let (_d, s) = store();
-        let job = commit_job(&s, snap(ID, 1, "requested before the reload"));
-        s.page_loaded();
-        assert_eq!(job(&s).unwrap(), Committed::Stale);
-        assert!(on_disk(&s, ID).is_none());
-    }
-
-    #[test]
     fn commit_command_takes_the_epoch_at_invocation() {
         let (_d, s) = store();
         let dir = s.dir.clone().unwrap();
@@ -1123,7 +1101,7 @@ mod tests {
     fn recovered_path_whose_folder_is_gone_stays_addressable() {
         let g = Grants::default();
         let p = "/no/such/folder/a.md";
-        assert_eq!(g.grant_recovered(p), p);
+        g.grant_recovered(Path::new(p));
         assert!(g.is_granted(Path::new(p)));
     }
 

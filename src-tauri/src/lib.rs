@@ -22,9 +22,10 @@ fn take_initial_file(state: tauri::State<InitialFile>) -> Option<String> {
     state.0.lock().unwrap().take()
 }
 
-/// The frontend approved quitting (after deleting the open document's snapshot). This run's other
-/// snapshots are deleted too (`Store::close`), before anything exits. A waiting Dock/logout/AppleScript terminate request gets its
-/// YES reply (AppKit then terminates); otherwise exit.
+/// The frontend approved quitting (after deleting the open document's snapshot). The store closes
+/// first (`Store::close`: the page's own snapshot goes, orphans are kept). A waiting
+/// Dock/logout/AppleScript terminate request gets its YES reply (AppKit then terminates);
+/// otherwise exit.
 #[tauri::command]
 fn quit_app(guard: tauri::State<TerminateGuard>, native: tauri::State<NativeHandle>, store: tauri::State<recovery::Store>) {
     store.close();
@@ -52,23 +53,18 @@ fn should_terminate<R: Runtime>(app: &tauri::AppHandle<R>) -> terminate::Decisio
     app.state::<TerminateGuard>().should_terminate(has_window, &*app.state::<NativeHandle>().0)
 }
 
-/// A page is (re)loading — at launch, or wry's reload after a webview content-process crash: its
-/// quit listener and unsaved state are gone (#7), and its recovery snapshot is orphaned so the new
-/// page is offered it (#11).
-fn page_started<R: Runtime, M: Manager<R>>(m: &M) {
+/// The page-load hook (registered in [`run`]). A page starting to load — at launch, or wry's
+/// reload after a webview content-process crash: its quit listener and unsaved state are gone
+/// (#7), and its recovery snapshot is orphaned so the new page is offered it (#11).
+fn page_load<R: Runtime, M: Manager<R>>(m: &M, event: tauri::webview::PageLoadEvent) {
+    if event != tauri::webview::PageLoadEvent::Started {
+        return;
+    }
     if let Some(native) = m.try_state::<NativeHandle>() {
         m.state::<TerminateGuard>().page_unloaded(&*native.0);
     }
     if let Some(store) = m.try_state::<recovery::Store>() {
         store.page_loaded();
-    }
-}
-
-/// The page-load hook (registered in [`run`]; a pass-through, as the mock runtime has no page
-/// loads to drive it with): a page starting to load runs [`page_started`].
-fn page_load<R: Runtime, M: Manager<R>>(m: &M, event: tauri::webview::PageLoadEvent) {
-    if event == tauri::webview::PageLoadEvent::Started {
-        page_started(m);
     }
 }
 
@@ -209,6 +205,7 @@ pub(crate) mod ipc_test {
 mod tests {
     use super::*;
     use tauri::test::mock_builder;
+    use recovery::tests::snap;
     use terminate::tests::Fake;
 
     /// Command names the frontend invokes: every `invoke("name"` / `invoke<T>("name"` in src/*.ts.
@@ -291,8 +288,7 @@ mod tests {
         let store = || mock_builder().manage(Grants::default()).manage(recovery::Store::new(None));
         let discard = ipc_test::invoke(store(), "recovery_discard", serde_json::json!({ "id": "x", "highWater": 0 }));
         assert_eq!(discard.unwrap(), serde_json::Value::Null);
-        let snapshot = serde_json::json!({ "id": "x", "generation": 1, "revision": 1, "text": "",
-            "format": { "bom": false, "eol": "\n", "mixed": false }, "path": null, "baseline": null });
+        let snapshot = snap("x", 1, "");
         let commit = ipc_test::invoke(store(), "recovery_commit", serde_json::json!({ "snapshot": snapshot }));
         assert_eq!(commit.unwrap(), "unavailable");
     }
@@ -346,11 +342,7 @@ mod tests {
         let fake = Fake::default();
         let b = mock_builder().manage(TerminateGuard::default()).manage(NativeHandle(Box::new(fake.clone())));
         let store = recovery::Store::new(Some(dir.clone()));
-        let mut s: recovery::Snapshot = serde_json::from_value(serde_json::json!({
-            "id": "planted-1", "generation": 1, "revision": 1, "text": "x",
-            "format": { "bom": false, "eol": "\n", "mixed": false }, "path": null, "baseline": null
-        }))
-        .unwrap();
+        let mut s = snap("planted-1", 1, "x");
         store.commit(s.clone()).unwrap();
         s.id = "open-doc".into();
         store.commit(s).unwrap(); // the page's id (the planted one was discarded by this commit)
@@ -368,11 +360,7 @@ mod tests {
             .manage(recovery::Store::new(Some(d.path().to_path_buf())))
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
-        let s: recovery::Snapshot = serde_json::from_value(serde_json::json!({
-            "id": "crashed", "generation": 1, "revision": 1, "text": "x",
-            "format": { "bom": false, "eol": "\n", "mixed": false }, "path": null, "baseline": null
-        }))
-        .unwrap();
+        let s = snap("crashed", 1, "x");
         let store = app.state::<recovery::Store>();
         store.commit(s).unwrap();
         assert!(store.offer().is_none());
