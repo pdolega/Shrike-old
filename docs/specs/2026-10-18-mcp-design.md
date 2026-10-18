@@ -1,6 +1,6 @@
 # Shrike MCP server — design
 
-Status: draft for review · 2026-10-18 · revised after review rounds 1–2 · issue #5 · implemented by #9
+Status: draft for review · 2026-10-18 · revised after review rounds 1–3 · issue #5 · implemented by #9
 
 ## Goal
 
@@ -150,10 +150,11 @@ shim → app  {"type":"cancel","id":7}
 - `proto` mismatch (old shim still running after an app update) → tool error
   `protocol_mismatch` ("Restart the MCP server in your client.").
 - The app re-validates `args` (any same-user process can connect).
-- **Message cap 2 MiB per line**, sized from the worst cases (all strings JSON-escaped at up to 6
-  bytes per UTF-16 unit): `get_document` reply ≤ 2 copies × (32 000 + 2 000) units × 6 B ≈
-  408 KB + ≤ 100 selection ranges; `edit_document` request ≤ 200 000 units of edit text × 6 B ≈
-  1.2 MB + overhead. Limits are enforced before sending (`too_large`), so the cap is never hit in
+- **Message cap 2 MiB per line**, sized from the worst case for *any* content: serde_json writes
+  a UTF-16 unit as at most 6 bytes (C0 controls as `\u00XX`; other BMP chars ≤ 3 UTF-8 bytes;
+  an astral pair = 2 units → 4 bytes, plus `\\`/`\"` = 2 bytes). `get_document` reply ≤ 2
+  copies × (32 000 + 2 000) units × 6 B ≈ 408 KB + ≤ 100 selection ranges; `edit_document`
+  request ≤ 200 000 units × 6 B ≈ 1.2 MB + overhead. Limits are enforced before sending (`too_large`), so the cap is never hit in
   normal operation; a line over the cap is a protocol violation and closes the connection.
 - **Ordering:** consent ([Permissions](#permissions)) runs per call, outside the webview queue.
   Only approved, consent-free work enters one app-wide FIFO to the webview, so a pending sheet
@@ -179,6 +180,14 @@ shim → app  {"type":"cancel","id":7}
   Only a hung or crashed webview gets here, because of the deadline check.
 - `handleRequest` always replies: `try/catch` maps any exception to `internal` (no mutation is
   done after the single dispatch, so an exception means no mutation).
+- **Rust side: no panics on the request path.** The release profile is `panic = "abort"` and stays
+  so (whole-app setting; size/speed), so a panic in MCP code would kill the editor with unsaved
+  text. All MCP code (`src-tauri/src/mcp/`) returns `Result` everywhere and is compiled with
+  `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic,
+  clippy::unreachable, clippy::todo)]`; mutexes are `tokio::sync::Mutex` / non-poisoning (no
+  `lock().unwrap()`); kernel buffers (`KERN_PROCARGS2`, `proc_pidpath`) are parsed with bounds
+  checks (`get`, `split_first`); objc calls go through `objc2` typed bindings. Any internal error
+  → `internal`. There is no `catch_unwind` safety net and none is claimed.
 - A webview reload drops pending requests: their Rust waiters resolve as above.
 
 ## Permissions
@@ -186,9 +195,12 @@ shim → app  {"type":"cancel","id":7}
 - **Per-client approval.** The first `tools/call` on a connection asks the user. The sheet names
   the **kernel-derived** client ([Client identity](#client-identity)) and its self-reported
   `clientInfo` as untrusted text. Example:
-  “**Claude Code** — `/Users/me/.local/share/claude/versions/2.1.302/claude` (unsigned)
-  calls itself “claude-code 2.1.302”. It wants to read and edit the open document in Shrike, and
-  could open any file already opened in Shrike this session.” — **Deny** (default) / **Allow**.
+  “**com.anthropic.claude-code** — Developer ID, Team `Q6L2SF6YDW` —
+  `/Users/me/.local/share/claude/versions/2.1.302` calls itself “claude-code 2.1.302”. It wants
+  to read and edit the open document in Shrike, and could open any file already opened in Shrike
+  this session.” — **Deny** (default) / **Allow**. (Verified with `codesign -dv`: Claude Code
+  2.1.302's executable is the file `…/versions/2.1.302`, identifier `com.anthropic.claude-code`,
+  Developer ID, Team `Q6L2SF6YDW`.)
   - Allow lasts until that connection closes; nothing is persisted. Rationale: a new agent session
     asks again; nothing to revoke or store.
   - **Deny** → the connection is denied **until its identity's backoff expires**: calls get
@@ -196,10 +208,16 @@ shim → app  {"type":"cancel","id":7}
     HH:MM, or restart the MCP server in your client"). The first call after expiry, on the same
     connection or a new one, prompts again. Backoff per identity key: 1 min, doubling per further
     Deny, cap 30 min. App restart resets it.
-  - **Global prompt limit:** at most 3 client-approval sheets per 5 min app-wide, regardless of
-    identity; over it → `not_approved` (retry time given) without a sheet. Rationale: identity keys
-    of unsigned binaries are trivially changed (copy to a new path), so per-identity backoff alone
-    doesn't stop a prompt loop.
+  - **Limits that don't starve real clients:**
+    - Per identity key: the Deny backoff above; plus at most 1 pending approval sheet per key.
+    - Global cap, only for **unsigned / ad-hoc** keys and only counting sheets that ended in
+      Deny or expiry: ≥ 3 such outcomes in 5 min → further unsigned/ad-hoc first calls get
+      `not_approved` without a sheet: "Too many denied approval requests from unsigned programs;
+      retry after HH:MM". Allowed sheets never count.
+    - Team-signed and Apple-platform identities are never subject to the global cap — only their
+      own backoff. So several real Claude Code / Cursor sessions starting together each get a
+      sheet. Rationale: unsigned keys are trivially changed (copy to a new path), signed keys
+      aren't.
   - Same-user processes are not a security boundary on macOS (pid reuse, ptrace, an attacker
     running the real client); this is consent, not authentication.
   - Approval is shown and recorded in Rust; the webview has no API to approve.
@@ -212,13 +230,23 @@ shim → app  {"type":"cancel","id":7}
     or second copy of Shrike is still recognised. If the peer is the shim, the client is the shim's
     parent (`proc_pidinfo(PROC_PIDTBSDINFO).pbi_ppid`); else the peer itself, labelled "connected
     directly".
-  - Shown: display name (outermost `.app` bundle name, else executable file name) **plus the full
-    canonical executable path** (`proc_pidpath`, middle-truncated to 120 chars) **plus the signer**:
-    Team ID and signing identifier, or "ad-hoc signed" / "unsigned".
-  - Backoff key: `team-id:signing-id` for validly signed clients, `apple:signing-id` for Apple
-    platform binaries (no Team ID) — neither can be forged by copying;
-    otherwise `unsigned:<canonical exe path>` — documented as bypassable by copying, which is why
-    the global prompt limit exists.
+  - **Signer classification** (Security.framework on the client's `SecCode`, validated with
+    `SecCodeCheckValidity` against a requirement — never by field presence alone):
+    1. satisfies `anchor apple` → **Apple platform** (e.g. `/bin/sleep`, id `com.apple.sleep`);
+    2. else satisfies `anchor apple generic and certificate leaf[subject.OU] = <TeamIdentifier>`
+       (Team ID from `SecCodeCopySigningInformation`) → **Team** (Developer ID / App Store);
+    3. else signing flags (`kSecCodeInfoFlags`) contain `kSecCodeSignatureAdhoc` (0x2) →
+       **ad-hoc** (e.g. Homebrew `node`: identifier `node-5555…`, `flags=0x2(adhoc)`, fails
+       `anchor apple generic` — verified with `codesign`); ad-hoc identifiers are self-chosen;
+    4. else **unsigned**.
+  - Shown: display name — outermost `.app` bundle name; else, for Team/Apple-signed code, the
+    signing identifier (Claude Code's executable is a file named `2.1.302`); else the executable
+    file name — **plus the full canonical executable path** (`proc_pidpath`, middle-truncated to
+    120 chars) **plus the signer**: "Developer ID, Team X", "Apple", "ad-hoc signed — identity not
+    verified", "unsigned — identity not verified".
+  - Backoff key: `team:<team-id>:<signing-id>` (Team), `apple:<signing-id>` (Apple platform) —
+    neither can be forged by copying; otherwise `unsigned:<canonical exe path>` (ad-hoc
+    included) — bypassable by copying, which is why the unsigned global cap exists.
   - `clientInfo` fields (`name`, `title`, `version`) are untrusted: each capped at 64 chars, C0/C1
     controls, bidi controls (U+202A–202E, U+2066–2069, U+200E/F) and line/paragraph separators
     removed, rendered inside quotes after “calls itself”.
@@ -231,10 +259,19 @@ shim → app  {"type":"cancel","id":7}
     (approval, #6 grant) only if the call is still live at the moment of the click — checked
     atomically with the click handler — so a stale sheet can never grant.
   - Calls that need no sheet never wait on this queue.
+  - **Path-sheet limits:** Cancel (or expiry) on a path sheet starts a backoff for that
+    (connection, canonical path): 1 min, doubling to 30 min; `open_file` on it meanwhile →
+    `user_cancelled` with the retry time, no sheet. Plus at most 5 path sheets per connection per
+    10 min (`user_cancelled`, "Too many open requests; retry after HH:MM").
 - **Alert presentation (focus-safe).** Native `NSAlert` (via `objc2-app-kit`, already in the
   dependency tree) shown as a **sheet on the main window**, never activating the app:
   - **Deny / Cancel is the default button** (Return) and also bound to Escape; Allow / Open has no
     key equivalent (must be clicked).
+  - **Keyboard and stray-click safe:** Allow / Open `setRefusesFirstResponder: YES` (Full Keyboard
+    Access Tab never lands on it; Deny/Cancel is the sheet's `initialFirstResponder`), and it is
+    **disabled for 1 s** after the sheet appears and again for 1 s each time the window becomes
+    key (re-armed via `NSWindowDidBecomeKeyNotification`), so Tab+Space or a click that was already
+    on its way can't approve.
   - If Shrike isn't frontmost: `requestUserAttention` (Dock bounce) only; the sheet waits there.
     Keystrokes in other apps never reach it.
   - Rationale: tauri-plugin-dialog's `OkCancelCustom` makes the first (Ok) button default and has
@@ -249,6 +286,10 @@ shim → app  {"type":"cancel","id":7}
      sheet. (An approved client can learn whether a path exists; accepted: it is already approved.)
   3. Extension of the **canonical** path ∈ `md`, `markdown`, `mdown`, `txt` (case-insensitive) →
      else `not_allowed`. A `notes.md → ~/.aws/credentials` symlink is `not_allowed`.
+  3a. `metadata(canonical)` must be a **regular file** (not a FIFO, socket, device or directory)
+     → else `not_allowed`; size ≤ **16 MiB** (`benchmark/corpus/large.md` is 10 MB) → else
+     `too_large`. The read re-checks both with `fstat` on the opened descriptor and reads at most
+     16 MiB + 1 bytes (a file that grew → `too_large`).
   4. Already granted (#6, canonical path) → open. Else a path sheet (via the consent queue):
      “**Claude Code** — `<full exe path>` wants to open `/canonical/path.md` in Shrike.” —
      **Cancel** (default) / **Open**. Open records an MCP
@@ -287,18 +328,19 @@ shim → app  {"type":"cancel","id":7}
 Results:
 
 - **Success:** `structuredContent` matching the tool's `outputSchema`, plus one text item with the
-  same JSON (2025-11-25 SHOULD for backwards compatibility). Size bounds below keep both copies
-  within Claude Code's default MCP output limit (~25 000 tokens).
+  same JSON (2025-11-25 SHOULD for backwards compatibility). The token budget below keeps both
+  copies together under Claude Code's default MCP output limit for any script.
 - **Error:** `isError: true`, one text item `"<code>: <message>"`, no `structuredContent` (so no
   client validates an error against `outputSchema`).
 - Argument errors (schema violations, limits) are tool errors `invalid_arguments` / `too_large`
   (2025-11-25: lets the model self-correct); unknown tool name → JSON-RPC `-32602`.
 
 Server `instructions` (sent in `initialize`): “Shrike edits one open markdown document. Call
-get_document first; it returns at most 16 000 characters from `from` (default 0) — page with
-`from = to` of the previous reply while `hasMore` is true, passing the first page's `revision` on
-every later page; on stale_revision start again from 0. Offsets are only valid for the revision
-they were read at. Pass documentId and revision to edit_document. Prefer oldText/newText edits with enough context to
+get_document first; it returns a window from `from` (default 0; at most 16 000 characters, fewer
+for non-Latin text) — page with `from = to` of the previous reply while `hasMore` is true,
+passing the first page's `documentId` and `revision` on every later page; on stale_revision or
+wrong_document start again from 0. Offsets are only valid for the document and revision they
+were read at. Pass documentId and revision to edit_document. Prefer oldText/newText edits with enough context to
 be unique. On stale_revision, call get_document again. Edits are not saved to disk — the user
 saves. While a file is open in Shrike, edit it through these tools, not by writing the file.”
 
@@ -306,15 +348,24 @@ saves. While a file is open in Shrike, edit it through these tools, not by writi
 
 | Limit | Value | Over it |
 |---|---|---|
-| `get_document` default window | 16 000 UTF-16 units | (paging) |
+| `get_document` default window | 16 000 UTF-16 units **and** the token budget | (paging) |
 | `get_document` window (`maxLength`) | 2–32 000 units | `invalid_arguments` |
 | `selection.ranges` returned | first 100 (+ `rangeCount`) | truncated, `rangeCount` tells |
 | `selection.mainText` | first 2 000 units (+ `mainTextTruncated`) | truncated |
 | `edit_document` edits | 1–100 | `invalid_arguments` |
 | `edit_document` Σ(`oldText` + `newText` + `insert`) | 200 000 units | `too_large` |
 
-Rationale: ~16 000 characters ×2 copies stays well under ~25 000 tokens; paging keeps any
-document size readable; edit size bounds keep every bridge message under the 2 MiB cap.
+**Token budget.** Claude Code 2.1.302 truncates an MCP result when its text blocks exceed
+`MAX_MCP_OUTPUT_TOKENS` (default 25 000) — a character estimate first, then a real token count
+(verified in its bundled code). Characters ≠ tokens for non-Latin text, so `get_document` also
+stops the window at an **estimated-token budget**: `text` + `mainText` ≤ **10 000 estimated
+tokens**, `mainText` first (≤ 2 000 units and ≤ 2 000 est. tokens), the window gets the rest.
+Per-unit estimate (deliberately pessimistic): printable ASCII 0.3, `\n`/`\t` 1, other C0
+controls 3 (escaped `\u00XX`), other BMP (CJK, accents) 1.5, each surrogate unit 2 (an emoji = 4).
+Worst case one copy ≈ 10 000 + ~300 metadata; two copies ≈ 20 600 < 25 000. The window always
+includes at least one whole character, so paging still progresses; `to`/`hasMore` report where it
+stopped. English text is still bounded by `maxLength` (16 000 units ≈ 4 800 est. tokens).
+Edit size bounds keep every bridge message under the 2 MiB cap.
 
 ### `get_document`
 
@@ -328,8 +379,10 @@ Input:
   "properties": {
     "from":      { "type": "integer", "minimum": 0, "description": "UTF-16 offset; default 0" },
     "maxLength": { "type": "integer", "minimum": 2, "maximum": 32000, "description": "default 16000" },
+    "documentId": { "type": "string", "description": "when paging: the documentId of the first page" },
     "revision":  { "type": "integer", "minimum": 0, "description": "when paging: the revision of the first page" }
   },
+  "dependentRequired": { "revision": ["documentId"], "documentId": ["revision"] },
   "additionalProperties": false
 }
 ```
@@ -373,11 +426,16 @@ Output:
 - `to = min(from + maxLength, length)`, moved back by one if it would split a surrogate pair.
   With `maxLength ≥ 2` the window is never empty while `from < length`, so paging always makes
   progress (`to > from` whenever `hasMore` was true).
-- `revision` given and ≠ current → `stale_revision` (restart paging from 0). All pages of one read
-  share one revision; edits (offset or text) use that revision.
+- Paging guard: `documentId` and `revision` come together (schema `dependentRequired`).
+  `documentId` ≠ open document → `wrong_document`; `revision` ≠ current → `stale_revision`;
+  either way restart from 0. Revisions are only unique within one id, so both are checked — a
+  New/Open between pages whose new document happens to have the same revision number is caught by
+  the id. All pages of one read share one (id, revision); edits use that pair.
+- The window ends at the first of: `from + maxLength`, `length`, or the token budget; then moved
+  back by one if it would split a surrogate pair (never below one whole character).
 - Explicit `null` for an optional field is `invalid_arguments` (same as the schema).
-- Errors: `out_of_range` (`from > length`, or inside a surrogate pair), `stale_revision`, `busy`,
-  `closing`.
+- Errors: `out_of_range` (`from > length`, or inside a surrogate pair), `wrong_document`,
+  `stale_revision`, `busy`, `closing`.
 
 ### `edit_document`
 
@@ -461,19 +519,31 @@ Semantics:
   it once #11 lands.
 - User selection is mapped through the change (CodeMirror default); the view does not scroll.
 - **Agent edits are visible until saved** (ruling: direct apply stays, but never silently):
-  - Each applied edit's ranges get an `cm-agent-edit` highlight (inserted/replaced text) or a
-    zero-width `⌫` marker widget (pure deletion), kept in a CodeMirror `StateField` and mapped
-    through every later change; a range that collapses to empty (e.g. undone, or the user deleted
-    it) is dropped. Marks show in both rendered and source view.
+  - Marks live in a CodeMirror `StateField` of `{id, ranges}` entries, changed **only by effects**,
+    never inferred from `userEvent`: `addAgentMarks({id, ranges})` (on the agent's own
+    transaction), `removeAgentMarks({id})`, `clearAgentMarks`. Ranges are mapped through every
+    change (`StateEffect.define({ map })` so history can map stored effects too); inserted /
+    replaced text gets a `cm-agent-edit` highlight, a pure deletion a zero-width `⌫` widget.
+  - **Tied to undo history** with `invertedEffects` (`@codemirror/commands`): the inverse of
+    `addAgentMarks{id}` is `removeAgentMarks{id}`; the inverse of `removeAgentMarks{id}` is
+    `addAgentMarks{id, ranges as they were in tr.startState}`. So undo of an agent edit removes
+    exactly its marks (a replacement's restored original text is never marked), and redo restores
+    them; an unrelated undo/redo never touches agent marks.
+  - Verified with an in-memory probe against the repo's `@codemirror/state` 6.7.6 /
+    `@codemirror/commands` 6.11.1: human prefix + agent replace `old→new` → undo → `"hold text"`,
+    no marks → redo → `"new"` marked; agent insert, unrelated human edit, undo/undo/redo → the
+    insert's mark follows its text exactly; agent deletion → `⌫` mapped through an unrelated human
+    delete and its undo, removed by undo of the deletion, back on redo.
   - The window title shows `name.md • — edited by agent` while any mark exists.
-  - Marks clear on a successful save (the user saw and saved them) and when the document becomes
-    clean again (undo back to the saved text). Undo of an agent edit removes its marks: the undone
-    insertion collapses to empty and is dropped; a deletion marker is dropped when a transaction
-    with `userEvent` `"undo"` changes text at its position (the re-insertion).
+  - `clearAgentMarks` (not added to history) is dispatched after a successful save and when the
+    document becomes clean. After a save the marked text *is* the saved text; undo/redo across the
+    save then only moves between saved and pre-agent states and doesn't re-mark (the `startState`
+    captured for an inverse has no marks for that id) — acceptable, since nothing unsaved and
+    unseen is left.
   - **Edit → Next Agent Change** (`⌥⌘]`) / **Previous** (`⌥⌘[`) scroll to and select the next
     mark, so off-screen edits are findable before saving.
-  - Cost: mapping a `RangeSet` per transaction is O(marks), no IPC — the keystroke-path rule holds;
-    no field state when there are no marks.
+  - Cost: mapping the marks per transaction is O(marks), no IPC — the keystroke-path rule holds;
+    the field is empty when there are no marks.
   - Not persisted: #11 recovery restores text without marks (title marker gone) — stated in
     README.
 
@@ -516,15 +586,18 @@ Semantics:
 2. Webview `controller.openForAgent(path, deadlineMs)`:
    1. `closing` → `closing`. Canonical path equals the open document's path → current
       id/revision with `alreadyOpen: true` (even if dirty — nothing is reloaded).
-   2. `isBusy()` → `busy`; dirty → `dirty`. Otherwise it runs as a controller action (user
-      actions queue behind it) and records `approved = (documentId, revision)`.
-   3. Read the file. Failure (missing, not UTF-8, I/O) → `open_failed` with the reader's
-      message, document untouched, **no error sheet**.
-   4. After the read, synchronously, immediately before replacing: `closing` → `closing`;
-      deadline passed → `busy`; `(documentId, revision) ≠ approved` (the user typed, or anything
-      else changed the text during the read) → `dirty` if now dirty, else `busy`. The buffer is
-      kept, and **no Save prompt** is ever raised (unlike `doRead`'s typing-during-read path).
-   5. Else load (decode, fresh `documentId`, #10 identity recorded as for any Open).
+   2. `isBusy()` → `busy`; dirty → `dirty`. Record `approved = (documentId, revision)`.
+   3. Read the file **outside the controller queue** (the user's ⌘S / Save As / Open are never
+      held behind a slow agent read), via the size-capped read (step 3a above). Failure (missing,
+      not UTF-8, not regular, too large, I/O) → `open_failed` / `not_allowed` / `too_large`,
+      document untouched, **no error sheet**. A result arriving after the deadline is dropped.
+   4. Then a **short swap**, queued as one controller action with no `await` inside, so it runs
+      after whatever user action is in flight and is never itself slow: `closing` → `closing`;
+      deadline passed → `busy` (result dropped); `(documentId, revision) ≠ approved` (the user
+      typed, saved as, opened…) → `dirty` if now dirty, else `busy`. The buffer is kept, and **no Save prompt** is ever raised
+      (unlike `doRead`'s typing-during-read path).
+   5. Else load inside that action (decode, fresh `documentId`, #10 identity recorded as for any
+      Open).
 
 ### Not in v1
 
@@ -554,15 +627,15 @@ agent-edit marks.
 | `busy` | yes | Starting, controller action running, deadline passed, IME composing, or text changed during an agent open |
 | `closing` | no | App is quitting (checked before `busy` for every tool) |
 | `invalid_arguments` | no | Schema violation or relative path |
-| `too_large` | no | Over a size limit |
-| `wrong_document` | no | Document replaced (New/Open) since read |
+| `too_large` | no | Over a size limit (edit text, or file > 16 MiB) |
+| `wrong_document` | no | Document replaced (New/Open) since read, incl. between pages |
 | `stale_revision` | yes (after re-read) | Text changed (or Reload) since read, incl. between pages |
 | `out_of_range` | no | Bad offsets |
 | `no_match` / `ambiguous_match` | no | `oldText` occurs 0 / >1 times |
 | `overlapping_edits` | no | Resolved ranges overlap |
-| `not_allowed` | no | Canonical path's extension not openable |
+| `not_allowed` | no | Canonical path's extension not openable, or not a regular file |
 | `dirty` | yes (after user saves) | `open_file` would discard unsaved changes |
-| `user_cancelled` | no | User cancelled a path sheet, or it timed out (60 s) |
+| `user_cancelled` | yes, after the time in the message | User cancelled a path sheet, it timed out (60 s), or path-sheet backoff/cap |
 | `open_failed` | no | Path missing or file unreadable |
 | `outcome_unknown` | no | Edit/open sent but no reply in time — re-read to check |
 | `internal` | no | Bug; nothing was changed |
@@ -613,10 +686,13 @@ built bundle in #9).
   identity derivation (shim detection without path equality, signer key, clientInfo sanitizing),
   lock + stale socket + pre-existing 0755 `mcp/` dir tightened, FIFO, consent queue (timeout,
   withdraw on cancel/disconnect, no grant after cancel), Deny backoff + re-prompt on the same
-  connection + global limit (fake alert, fake clock), grant recording, deadline/outcome_unknown.
+  connection, unsigned-only global cap (signed clients never starved), path-sheet backoff and cap
+  (fake alert, fake clock), signer classification (Apple / Team / ad-hoc / unsigned on real
+  binaries), regular-file and size checks, grant recording, deadline/outcome_unknown, worst-case
+  message sizes with CJK / emoji / control characters.
 - Rust conformance (rmcp client against the shim over in-memory pipes, fake app link):
   2026-07-28 `server/discover` → `-32022` with `supported`; `initialize` at `2025-11-25` and
-  `2025-06-18` echoed; `2024-11-05` → `2025-11-25`; `tools/list` byte-equal to the schema files;
+  `2025-06-18` echoed; `2024-11-05` → `2025-11-25`; `tools/list` semantically equal to the schema files;
   every success validates against its `outputSchema`; every error code reaches the client as
   `isError` text; `not_running` with no socket. Schema comparisons are semantic JSON equality
   (rmcp re-serializes schema maps with sorted keys).
@@ -625,11 +701,17 @@ built bundle in #9).
   Reload, wrong_document after New/Open, `busy` while a controller action runs, deadline expiry
   (on entry, after slow resolution, after a slow read), typing during an agent open's read → `dirty`
   with buffer kept and no Save prompt, `closing` before `busy`, always-reply on exceptions, paging
-  (revision mismatch, emoji at the window boundary with `maxLength` 2), main range first, agent-edit
-  marks (added, mapped, dropped on undo, cleared on save/clean, title marker, next/previous).
+  (revision and documentId mismatch incl. New/Open with an equal revision number, emoji at the
+  window boundary with `maxLength` 2, token budget with CJK / emoji / control-char text), main
+  range first, agent-edit marks (history-tied: replacement undo on a dirty doc leaves no mark,
+  undo+redo of insert/replace/delete restores marks, unrelated undo at a deletion marker keeps it,
+  cleared on save/clean, title marker, next/previous), agent open read outside the queue (slow read
+  then user ⌘S runs immediately; late result dropped).
 - Manual matrix: Claude Code, Cursor, Claude Desktop (versions recorded in README) × {app not
   running, Deny (+ backoff, re-prompt after expiry on the same session), Return/Escape while
-  typing in another app don't approve, get + edit + ⌘Z, agent edit off-screen → title marker +
+  typing in another app don't approve, Full Keyboard Access on: Tab+Space and an immediate click
+  on a fresh sheet don't approve, get + edit + ⌘Z, get_document on a 40 000-char Japanese file
+  (no truncation warning, `hasMore` paging works), agent edit off-screen → title marker +
   ⌥⌘] finds it + marks cleared by ⌘S, edit after typing (stale), open_file with dirty buffer →
   `dirty`, symlinked `.md` → `not_allowed`, client cancels while its path sheet is pending → sheet
   disappears, nothing granted}; record the negotiated version from each client's MCP log.
