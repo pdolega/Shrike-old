@@ -1,7 +1,7 @@
 import { describe, expect, test, vi } from "vitest";
 import { EditorSelection, StateEffect, StateField, type EditorState, type TransactionSpec } from "@codemirror/state";
 import { redo, undo } from "@codemirror/commands";
-import { applyChanges, documentIdentity, getIdentity, readDocument, type Change, type EditTarget } from "./bridge";
+import { AGENT_USER_EVENT, applyChanges, getIdentity, readDocument, type ApplyError, type Change, type EditTarget } from "./bridge";
 import { DocumentController, type Host, type SaveChoice } from "./controller";
 import { createEditorState, setEditableEffect, toggleModeEffect } from "./editor";
 
@@ -37,7 +37,15 @@ function setup(files: Record<string, string> = {}, ask: () => Promise<SaveChoice
     target.dispatch({ changes: { from: at, insert: text }, selection: EditorSelection.cursor(at + text.length), userEvent: "input.type" });
   const run = (cmd: typeof undo) => cmd({ state, dispatch: (tr) => (state = tr.state) });
   const text = () => state.doc.toString();
-  return { c, files, target, type, run, text, getState: () => state };
+  /** Apply against `held` (default: the current identity), expect `code`, and no state change. */
+  const rejects = (code: ApplyError, changes: Change[], held = getIdentity(state)) => {
+    const before = state;
+    const r = applyChanges(target, held.id, held.revision, changes);
+    expect(r).toMatchObject({ ok: false, code });
+    expect(state).toBe(before);
+    return r;
+  };
+  return { c, files, target, type, run, text, rejects, getState: () => state };
 }
 
 /** Read, then apply against what was read (the agent's view of the doc). */
@@ -88,7 +96,6 @@ describe("identity", () => {
     const a = createEditorState("", "source");
     const b = createEditorState("", "source");
     expect(getIdentity(a).id).not.toBe(getIdentity(b).id);
-    expect(documentIdentity()).toBe(documentIdentity());
   });
 
   test("readDocument returns text with the identity it belongs to", () => {
@@ -104,42 +111,35 @@ describe("applyChanges", () => {
     const { target, type, text, getState } = setup();
     type("hello world");
     const r = agentEdit(target, [{ from: 0, to: 5, insert: "HELLO" }, { from: 11, to: 11, insert: "!" }]);
-    expect(r).toEqual({ ok: true, revision: getIdentity(getState()).revision });
-    expect(r.ok && r.revision).toBe(2);
+    expect(r).toEqual({ ok: true, revision: 2 });
+    expect(getIdentity(getState()).revision).toBe(2);
     expect(text()).toBe("HELLO world!");
   });
 
   test("typing between read and apply → stale_revision, nothing changed", () => {
-    const { target, type, text, getState } = setup();
+    const { type, text, getState, rejects } = setup();
     type("abc");
     const { id, revision } = readDocument(getState());
     type("d");
-    const before = getState();
-    const r = applyChanges(target, id, revision, [{ from: 0, to: 1, insert: "X" }]);
-    expect(r).toMatchObject({ ok: false, code: "stale_revision" });
+    const r = rejects("stale_revision", [{ from: 0, to: 1, insert: "X" }], { id, revision });
     expect(!r.ok && r.message).toContain("current revision is 2");
-    expect(getState()).toBe(before);
     expect(text()).toBe("abcd");
   });
 
   test("New between read and apply → wrong_document, nothing changed", async () => {
-    const { c, target, type, getState } = setup();
+    const { c, type, getState, rejects } = setup();
     type("abc");
     const { id, revision } = readDocument(getState());
     await c.newDocument();
-    const before = getState();
-    expect(applyChanges(target, id, revision, [{ from: 0, to: 0, insert: "X" }])).toMatchObject({ ok: false, code: "wrong_document" });
-    expect(getState()).toBe(before);
+    rejects("wrong_document", [{ from: 0, to: 0, insert: "X" }], { id, revision });
   });
 
   test("Open between read and apply → wrong_document even with an equal revision", async () => {
-    const { c, target, text, getState } = setup({ "/a.md": "file" });
+    const { c, text, getState, rejects } = setup({ "/a.md": "file" });
     const { id, revision } = readDocument(getState()); // revision 0
     await c.openPath("/a.md"); // new doc, also revision 0
     expect(getIdentity(getState()).revision).toBe(revision);
-    const before = getState();
-    expect(applyChanges(target, id, revision, [{ from: 0, to: 0, insert: "X" }])).toMatchObject({ ok: false, code: "wrong_document" });
-    expect(getState()).toBe(before);
+    rejects("wrong_document", [{ from: 0, to: 0, insert: "X" }], { id, revision });
     expect(text()).toBe("file");
   });
 
@@ -152,12 +152,10 @@ describe("applyChanges", () => {
   });
 
   test("offset inside a surrogate pair → out_of_range, nothing changed", () => {
-    const { target, type, getState } = setup();
+    const { type, rejects } = setup();
     type("😀x");
-    const before = getState();
-    expect(agentEdit(target, [{ from: 1, to: 1, insert: "X" }])).toMatchObject({ ok: false, code: "out_of_range" });
-    expect(agentEdit(target, [{ from: 0, to: 1, insert: "X" }])).toMatchObject({ ok: false, code: "out_of_range" });
-    expect(getState()).toBe(before);
+    rejects("out_of_range", [{ from: 1, to: 1, insert: "X" }]);
+    rejects("out_of_range", [{ from: 0, to: 1, insert: "X" }]);
   });
 
   test("CRLF + BOM file: offsets index the decoded doc; save re-encodes", async () => {
@@ -179,11 +177,9 @@ describe("applyChanges", () => {
     ["from > to", [{ from: 2, to: 1, insert: "" }]],
     ["second change bad", [{ from: 0, to: 1, insert: "X" }, { from: 2, to: 9, insert: "" }]],
   ])("out_of_range: %s → rejected, nothing changed", (_name, changes) => {
-    const { target, type, getState } = setup();
+    const { type, rejects } = setup();
     type("abc");
-    const before = getState();
-    expect(agentEdit(target, changes)).toMatchObject({ ok: false, code: "out_of_range" });
-    expect(getState()).toBe(before);
+    rejects("out_of_range", changes);
   });
 
   test.each<[string, Change[]]>([
@@ -192,11 +188,9 @@ describe("applyChanges", () => {
     ["insert inside a later-listed replacement", [{ from: 2, to: 2, insert: "Y" }, { from: 1, to: 3, insert: "X" }]],
     ["insert inside a replaced range", [{ from: 0, to: 2, insert: "X" }, { from: 1, to: 1, insert: "Y" }]],
   ])("overlapping_edits: %s → rejected, nothing changed", (_name, changes) => {
-    const { target, type, getState } = setup();
+    const { type, rejects } = setup();
     type("abc");
-    const before = getState();
-    expect(agentEdit(target, changes)).toMatchObject({ ok: false, code: "overlapping_edits" });
-    expect(getState()).toBe(before);
+    rejects("overlapping_edits", changes);
   });
 
   test.each<[string, Change[]]>([
@@ -215,11 +209,9 @@ describe("applyChanges", () => {
     ["NaN", [{ from: NaN, to: 1, insert: "" }]],
     ["insert not a string", [{ from: 0, to: 0, insert: 5 as unknown as string }]],
   ])("invalid_arguments: %s → rejected, nothing changed", (_name, changes) => {
-    const { target, type, getState } = setup();
+    const { type, rejects } = setup();
     type("abc");
-    const before = getState();
-    expect(agentEdit(target, changes)).toMatchObject({ ok: false, code: "invalid_arguments" });
-    expect(getState()).toBe(before);
+    rejects("invalid_arguments", changes);
   });
 
   test("empty changes do not split history: type, apply([]), type, undo → both typings undone", () => {
@@ -247,15 +239,13 @@ describe("applyChanges", () => {
 
   test.each(["quit", "new"] as const)("busy while the save prompt for %s is pending; works after Cancel", async (action) => {
     let answer!: (c: SaveChoice) => void;
-    const { c, target, type, text, getState } = setup({}, () => new Promise((res) => (answer = res)));
+    const { c, target, type, text, rejects } = setup({}, () => new Promise((res) => (answer = res)));
     type("abc");
     expect(c.isBusy()).toBe(false);
     const done = action === "quit" ? c.closeAndQuit(async () => {}) : c.newDocument();
     expect(c.isBusy()).toBe(true);
     await vi.waitFor(() => expect(answer).toBeDefined());
-    const before = getState();
-    expect(agentEdit(target, [{ from: 0, to: 0, insert: "X" }])).toMatchObject({ ok: false, code: "busy" });
-    expect(getState()).toBe(before);
+    rejects("busy", [{ from: 0, to: 0, insert: "X" }]);
     answer("cancel");
     await done;
     expect(c.isBusy()).toBe(false);
@@ -265,7 +255,7 @@ describe("applyChanges", () => {
 
   test("busy until every queued action settles: second prompt still open after the first is cancelled", async () => {
     const answers: Array<(c: SaveChoice) => void> = [];
-    const { c, target, type, getState } = setup({}, () => new Promise((res) => answers.push(res)));
+    const { c, type, rejects } = setup({}, () => new Promise((res) => answers.push(res)));
     type("abc");
     const first = c.newDocument();
     const second = c.newDocument();
@@ -274,9 +264,7 @@ describe("applyChanges", () => {
     await first;
     await vi.waitFor(() => expect(answers).toHaveLength(2));
     expect(c.isBusy()).toBe(true);
-    const before = getState();
-    expect(agentEdit(target, [{ from: 0, to: 0, insert: "X" }])).toMatchObject({ ok: false, code: "busy" });
-    expect(getState()).toBe(before);
+    rejects("busy", [{ from: 0, to: 0, insert: "X" }]);
     answers[1]("cancel");
     await second;
     expect(c.isBusy()).toBe(false);
@@ -331,22 +319,6 @@ describe("applyChanges", () => {
     expect(text()).toBe("a😀𝄞b");
   });
 
-  test.each([false, true])("deletion (mixed with an insertion: %s): text, revision, dirty, one-step undo/redo", async (mixed) => {
-    const { c, target, run, text, getState } = setup({ "/a.md": "abcd" });
-    await c.openPath("/a.md");
-    const held = readDocument(getState());
-    const changes: Change[] = [{ from: 1, to: 3, insert: "" }];
-    if (mixed) changes.push({ from: 4, to: 4, insert: "!" });
-    expect(applyChanges(target, held.id, held.revision, changes)).toEqual({ ok: true, revision: held.revision + 1 });
-    expect(text()).toBe(mixed ? "ad!" : "ad");
-    expect(c.isDirty()).toBe(true);
-    run(undo);
-    expect(text()).toBe("abcd");
-    expect(c.isDirty()).toBe(false);
-    run(redo);
-    expect(text()).toBe(mixed ? "ad!" : "ad");
-  });
-
   test("effects-only apply does not split history: type, apply(no-op + effect), type, undo → both typings undone", () => {
     const mark = StateEffect.define<number>();
     const { target, type, run, text } = setup();
@@ -375,27 +347,24 @@ describe("applyChanges", () => {
   });
 
   test("U+FEFF: allowed mid-text; rejected when deleting the text before a mid-doc U+FEFF", () => {
-    const { target, type, text, getState } = setup();
+    const { target, type, text, rejects } = setup();
     type("ab");
     expect(agentEdit(target, [{ from: 1, to: 1, insert: "x\uFEFFy" }]).ok).toBe(true);
     expect(agentEdit(target, [{ from: 0, to: 0, insert: "z\uFEFF" }]).ok).toBe(true);
     expect(text()).toBe("z\uFEFFax\uFEFFyb");
-    const before = getState();
-    expect(agentEdit(target, [{ from: 0, to: 1, insert: "" }])).toMatchObject({ ok: false, code: "invalid_arguments" });
-    expect(getState()).toBe(before);
+    rejects("invalid_arguments", [{ from: 0, to: 1, insert: "" }]);
   });
 
-  test.each([
-    ["shortening", { from: 1, to: 4, insert: "X" }, "aXefghi!"],
-    ["lengthening", { from: 1, to: 2, insert: "LONG" }, "aLONGcdefghi!"],
-  ] as const)("%s replacement plus a later edit in pre-edit coordinates; one-step undo/redo", async (_name, change, expected) => {
+  test.each<[string, Change[], string]>([
+    ["deletion", [{ from: 1, to: 4, insert: "" }], "aefghi"],
+    ["deletion plus an insertion", [{ from: 1, to: 4, insert: "" }, { from: 9, to: 9, insert: "!" }], "aefghi!"],
+    ["shortening replacement plus a later edit", [{ from: 1, to: 4, insert: "X" }, { from: 9, to: 9, insert: "!" }], "aXefghi!"],
+    ["lengthening replacement plus a later edit", [{ from: 1, to: 2, insert: "LONG" }, { from: 9, to: 9, insert: "!" }], "aLONGcdefghi!"],
+  ])("%s (pre-edit coordinates): text, revision, dirty, one-step undo/redo", async (_name, changes, expected) => {
     const { c, target, run, text, getState } = setup({ "/a.md": "abcdefghi" });
     await c.openPath("/a.md");
     const held = readDocument(getState());
-    expect(applyChanges(target, held.id, held.revision, [{ ...change }, { from: 9, to: 9, insert: "!" }])).toEqual({
-      ok: true,
-      revision: held.revision + 1,
-    });
+    expect(applyChanges(target, held.id, held.revision, changes)).toEqual({ ok: true, revision: held.revision + 1 });
     expect(text()).toBe(expected);
     expect(c.isDirty()).toBe(true);
     run(undo);
@@ -420,14 +389,12 @@ describe("applyChanges", () => {
   });
 
   test("frozen editor (quit approved) → closing, nothing changed", async () => {
-    const { c, target, type, getState } = setup();
+    const { c, type, getState, rejects } = setup();
     type("abc");
     const { id, revision } = getIdentity(getState());
     c.closeAndQuit(async () => {});
     await vi.waitFor(() => expect(getState().readOnly).toBe(true));
-    const before = getState();
-    expect(applyChanges(target, id, revision, [{ from: 0, to: 0, insert: "X" }])).toMatchObject({ ok: false, code: "closing" });
-    expect(getState()).toBe(before);
+    rejects("closing", [{ from: 0, to: 0, insert: "X" }], { id, revision });
   });
 
   test("extra effects are applied in the same transaction as the text change", () => {
@@ -437,7 +404,7 @@ describe("applyChanges", () => {
       create: () => null,
       update: (v, tr) => {
         const marks = tr.effects.filter((e) => e.is(mark)).map((e) => e.value as number);
-        if (marks.length || tr.docChanged) seen.push({ docChanged: tr.docChanged, marks, userEvent: tr.isUserEvent("input.mcp") });
+        if (marks.length || tr.docChanged) seen.push({ docChanged: tr.docChanged, marks, userEvent: tr.isUserEvent(AGENT_USER_EVENT) });
         return v;
       },
     });
