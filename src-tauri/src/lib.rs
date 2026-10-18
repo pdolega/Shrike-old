@@ -1,6 +1,7 @@
 mod files;
 mod grants;
 mod menu;
+mod terminate;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -9,6 +10,7 @@ use tauri::ipc::Invoke;
 use tauri::{Emitter, Manager, RunEvent, Runtime};
 
 use grants::Grants;
+use terminate::TerminateGuard;
 
 /// File passed on the command line or via Finder before the frontend was ready.
 struct InitialFile(Mutex<Option<String>>);
@@ -21,10 +23,28 @@ fn take_initial_file(state: tauri::State<InitialFile>) -> Option<String> {
     state.0.lock().unwrap().take()
 }
 
+/// The frontend approved quitting. A Dock/logout/AppleScript quit waiting in
+/// `applicationShouldTerminate:` gets its YES reply (AppKit then terminates); otherwise exit.
 #[tauri::command]
 fn quit_app<R: Runtime>(app: tauri::AppHandle<R>) {
     app.state::<Quitting>().0.store(true, Ordering::SeqCst);
-    app.exit(0);
+    if !finish_terminate(&app, true) {
+        app.exit(0);
+    }
+}
+
+/// The frontend's quit guard was cancelled or failed: a waiting terminate request gets NO.
+#[tauri::command]
+fn quit_cancelled<R: Runtime>(app: tauri::AppHandle<R>) {
+    finish_terminate(&app, false);
+}
+
+/// Replies to a pending `applicationShouldTerminate:`; false if none is pending.
+fn finish_terminate<R: Runtime>(app: &tauri::AppHandle<R>, approved: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    return app.state::<TerminateGuard>().finish(approved, &terminate::macos::AppKit(app));
+    #[cfg(not(target_os = "macos"))]
+    return { let _ = (app, approved); false };
 }
 
 /// Prints launch-to-editable time when SHRIKE_TIMING is set (one call at boot; never on keystrokes).
@@ -57,6 +77,7 @@ commands![
     files::pick_save_path,
     take_initial_file,
     quit_app,
+    quit_cancelled,
     mark_ready,
 ];
 
@@ -69,6 +90,7 @@ pub fn run() {
         .manage(InitialFile(Mutex::new(initial)))
         .manage(grants)
         .manage(Quitting(AtomicBool::new(false)))
+        .manage(TerminateGuard::default())
         .manage(Started(started))
         .menu(menu::build)
         .on_menu_event(|app, event| {
@@ -78,10 +100,20 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Shrike");
 
+    #[cfg(target_os = "macos")]
+    {
+        let handle = app.handle().clone();
+        terminate::macos::install(move || {
+            let approved = handle.state::<Quitting>().0.load(Ordering::SeqCst);
+            let has_window = !handle.webview_windows().is_empty();
+            handle.state::<TerminateGuard>().should_terminate(approved, has_window, &terminate::macos::AppKit(&handle))
+        });
+    }
+
     app.run(|app, event| match event {
         // Exit request with code None while the window is open: route through the frontend's
-        // unsaved-changes guard, which calls quit_app when it's safe. (Dock → Quit does NOT reach
-        // here on tao 0.37 — no applicationShouldTerminate: — see README Known limitations.)
+        // unsaved-changes guard, which calls quit_app when it's safe. (Dock → Quit, logout and
+        // AppleScript quit don't reach here; they go through terminate::macos.)
         RunEvent::ExitRequested { code: None, api, .. }
             if !app.state::<Quitting>().0.load(Ordering::SeqCst) && !app.webview_windows().is_empty() =>
         {
@@ -179,7 +211,13 @@ mod tests {
     /// are covered by the test above, which reads the same list `handlers()` is built from.
     #[test]
     fn commands_are_routed_through_handlers() {
-        let app = || mock_builder().manage(Grants::default()).manage(InitialFile(Mutex::new(None))).manage(Started(Instant::now()));
+        let app = || {
+            mock_builder()
+                .manage(Grants::default())
+                .manage(InitialFile(Mutex::new(None)))
+                .manage(Started(Instant::now()))
+                .manage(TerminateGuard::default())
+        };
         // Missing arguments fail in argument parsing, after routing and before any I/O or panel.
         for cmd in ["read_file", "write_file", "pick_save_path"] {
             let err = ipc_test::invoke(app(), cmd, serde_json::json!({})).unwrap_err().to_string();
@@ -187,6 +225,8 @@ mod tests {
         }
         assert_eq!(ipc_test::invoke(app(), "take_initial_file", serde_json::json!({})).unwrap(), serde_json::Value::Null);
         assert_eq!(ipc_test::invoke(app(), "mark_ready", serde_json::json!({})).unwrap(), serde_json::Value::Null);
+        // No terminate request pending: nothing to reply to.
+        assert_eq!(ipc_test::invoke(app(), "quit_cancelled", serde_json::json!({})).unwrap(), serde_json::Value::Null);
         let err = ipc_test::invoke(app(), "no_such_command", serde_json::json!({})).unwrap_err().to_string();
         assert!(err.contains("not found"), "{err}");
     }

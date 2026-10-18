@@ -272,9 +272,34 @@ describe("closeAndQuit", () => {
     const { c, type, isEditable } = setup({ choice: "cancel" });
     type("x");
     const exit = vi.fn(async () => {});
-    await c.closeAndQuit(exit);
+    expect(await c.closeAndQuit(exit)).toBe(false);
     expect(exit).not.toHaveBeenCalled();
     expect(isEditable()).toBe(true);
+  });
+  test("dirty + save: failed write or cancelled Save As → false, no exit", async () => {
+    for (const opts of [{ writeFails: true }, { savePath: null }]) {
+      const { c, type, isEditable } = setup({ choice: "save", ...opts });
+      type("x");
+      const exit = vi.fn(async () => {});
+      expect(await c.closeAndQuit(exit)).toBe(false);
+      expect(exit).not.toHaveBeenCalled();
+      expect(isEditable()).toBe(true);
+    }
+  });
+  test("dirty + save succeeds → saved, then exit", async () => {
+    const { c, type, files } = setup({ choice: "save" });
+    type("x");
+    const exit = vi.fn(async () => {});
+    expect(await c.closeAndQuit(exit)).toBe(true);
+    expect(files["/tmp/new.md"]).toBe("x");
+    expect(exit).toHaveBeenCalledOnce();
+  });
+  test("clean → exit without asking", async () => {
+    const { c, host } = setup({ choice: "cancel" });
+    const exit = vi.fn(async () => {});
+    expect(await c.closeAndQuit(exit)).toBe(true);
+    expect(exit).toHaveBeenCalledOnce();
+    expect(host.askSaveChanges).not.toHaveBeenCalled();
   });
   test("approved → editor frozen, exit called, later actions are no-ops", async () => {
     const { c, host, type, isEditable } = setup({ choice: "discard" });
@@ -285,8 +310,11 @@ describe("closeAndQuit", () => {
     const save = c.save(); // queued behind the quit
     await vi.waitFor(() => expect(exit).toHaveBeenCalled());
     expect(isEditable()).toBe(false);
+    const again = c.closeAndQuit(exit); // queued too: already approved
     release();
-    await quitting;
+    expect(await quitting).toBe(true);
+    expect(await again).toBe(true);
+    expect(exit).toHaveBeenCalledOnce();
     expect(await save).toBe(false);
     expect(host.pickSavePath).not.toHaveBeenCalled();
   });

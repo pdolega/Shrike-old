@@ -23,7 +23,6 @@ AI-oriented markdown editor for Mac. POC stage.
 - Files with mixed line endings are normalized to their dominant ending on save.
 - Launch-to-editable (includes file load; release build, `SHRIKE_TIMING=1`, Apple M5 Pro per `sysctl machdep.cpu.brand_string`; warm runs, not cold-cache): median 400 ms small.md (2.4 KB, 5 runs), median 465 ms large.md (10 MB, 3 runs); bundle 4.3 MB.
 - Known limitations:
-  - Dock → Quit, logout/shutdown and AppleScript `quit` exit WITHOUT the save prompt — unsaved changes are lost. Use ⌘Q or close the window instead. Cause: tao 0.37 / Tauri 2.12 implement no `applicationShouldTerminate:`; tao's `applicationWillTerminate` exits directly, so `ExitRequested` never fires (tauri#9198, #13778).
   - Saving replaces the file atomically, so only the permission mode is preserved (owner/group/xattrs/Finder tags and hard links are not).
   - Fenced code fences are hidden off the cursor line.
 
