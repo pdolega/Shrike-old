@@ -1,12 +1,12 @@
 # Shrike MCP server — design
 
-Status: draft for review · 2026-10-18 · revised after review round 1 · issue #5 · implemented by #9
+Status: draft for review · 2026-10-18 · revised after review rounds 1–2 · issue #5 · implemented by #9
 
 ## Goal
 
 Local agents (Claude Code, Cursor, Claude Desktop) read and edit the document open in the running
 Shrike window, and open files in it. Edits are safe if the user typed meanwhile, are one undo step,
-and the user stays in control of disk writes. No network access.
+are visibly marked until the user saves, and reach disk only when the user saves. No network access.
 
 Depends on: #6 (grant table), #8 (document id, revisions, safe edits), #10 (external-change
 check). Full data-safety promise also needs #7 (quit guard) and #11 (autosave/recovery) — see
@@ -60,7 +60,9 @@ to log both directions.
   version (`get_info().protocol_version = V_2025_11_25`). Rationale: `structuredContent` /
   `outputSchema` start at `2025-06-18`.
 - **SDK: `rmcp` =3.5.1** (official Rust SDK, latest stable, crates.io 2026-10-05 [4];
-  `rust-version = 1.88`), features `server`, `transport-io` only. Tools are implemented by hand
+  its own `rust-version = 1.88`), features `server`, `transport-io` only. Shrike's own
+  `rust-version` is the maximum over the locked dependency graph — today 1.90 (tauri 2.12.x,
+  tauri-plugin-dialog 2.8.3; checked with `cargo metadata`), not rmcp's. Tools are implemented by hand
   (`list_tools`/`call_tool`), no `#[tool]` macros, so the schemas served are exactly the
   hand-written ones below (see [Schemas](#schemas-and-validation)).
 - **Revisit** when Claude Desktop and Cursor negotiate `2026-07-28`; the tool layer uses no MCP
@@ -153,18 +155,24 @@ shim → app  {"type":"cancel","id":7}
   408 KB + ≤ 100 selection ranges; `edit_document` request ≤ 200 000 units of edit text × 6 B ≈
   1.2 MB + overhead. Limits are enforced before sending (`too_large`), so the cap is never hit in
   normal operation; a line over the cap is a protocol violation and closes the connection.
-- **Ordering:** consent ([Permissions](#permissions)) runs per connection, outside the webview
-  queue. Only approved, consent-free work enters one app-wide FIFO to the webview, so a pending
-  alert never blocks other clients.
-- `cancel`: a call still in the FIFO is dropped (no reply needed — the shim already answered the
-  client); a call already sent to the webview is not recalled — its deadline still applies.
+- **Ordering:** consent ([Permissions](#permissions)) runs per call, outside the webview queue.
+  Only approved, consent-free work enters one app-wide FIFO to the webview, so a pending sheet
+  never delays calls that need no consent (any call from an approved client except `open_file` on
+  an ungranted path). Calls that do need a sheet wait at most 60 s for their turn plus answer
+  (see [Consent queue](#consent-queue)).
+- `cancel` (or the connection closing): a call waiting for consent is withdrawn (its sheet is
+  dismissed or dequeued, nothing is recorded); a call still in the FIFO is dropped (no reply
+  needed — the shim already answered the client); a call already sent to the webview is not
+  recalled — its deadline still applies.
 
 ### Webview requests: deadlines and always-reply
 
 - Rust → webview: `{"reqId", "op", "args", "deadlineMs"}` (`deadlineMs` = `Date.now()`-comparable
   wall-clock ms: now + 5 s for `get_document`/`edit_document`, now + 10 s for `open_file`).
-- The webview **checks `deadlineMs` immediately before mutating**; past it → reply `busy`, no
-  mutation.
+- The webview **checks `deadlineMs` immediately before mutating** — i.e. after every `await`
+  (IME wait, file read) and after edit resolution, in the same synchronous block as the
+  `dispatch`/`load`; past it → reply `busy`, no mutation. `openForAgent` receives the deadline
+  and checks it after the read returns, right before replacing the document.
 - Rust waits until `deadlineMs + 1 s` for `mcp_reply`. No reply by then:
   `get_document` → `busy` (retryable; nothing could have changed); `edit_document`/`open_file` →
   **`outcome_unknown`** (not retryable: "Call get_document to see whether the edit was applied").
@@ -175,25 +183,54 @@ shim → app  {"type":"cancel","id":7}
 
 ## Permissions
 
-- **Per-client approval.** The first `tools/call` on a connection asks the user. The alert names
-  the **kernel-derived** client: from the peer pid, if its executable is the Shrike binary (the
-  shim), use its parent (`proc_pidinfo(PROC_PIDTBSDINFO).pbi_ppid`) and show the outermost `.app`
-  bundle containing that parent's executable (`proc_pidpath`), else its full path; if the peer
-  isn't the Shrike binary, show the peer's own executable and "connected directly". `clientInfo`
-  is shown after it as "calls itself …". Example: “**Claude Code** (`/Users/…/bin/claude`,
-  calls itself claude-code 2.1.302) wants to read and edit the open document in Shrike. It can
-  also open any file already opened in Shrike this session.” — **Deny** (default) / **Allow**.
+- **Per-client approval.** The first `tools/call` on a connection asks the user. The sheet names
+  the **kernel-derived** client ([Client identity](#client-identity)) and its self-reported
+  `clientInfo` as untrusted text. Example:
+  “**Claude Code** — `/Users/me/.local/share/claude/versions/2.1.302/claude` (unsigned)
+  calls itself “claude-code 2.1.302”. It wants to read and edit the open document in Shrike, and
+  could open any file already opened in Shrike this session.” — **Deny** (default) / **Allow**.
   - Allow lasts until that connection closes; nothing is persisted. Rationale: a new agent session
     asks again; nothing to revoke or store.
-  - **Deny** → every call on that connection returns `not_approved`, and the identity (the
-    displayed executable path) is remembered for the app session with backoff: no new prompt for
-    that identity for 1 min, doubling per further Deny up to 30 min; calls meanwhile get
-    `not_approved` at once. App restart resets it.
-  - Same-user processes are not a security boundary on macOS (pid reuse, ptrace); this is
-    consent, not authentication.
+  - **Deny** → the connection is denied **until its identity's backoff expires**: calls get
+    `not_approved` at once, with the retry time in the message ("Denied in Shrike; retry after
+    HH:MM, or restart the MCP server in your client"). The first call after expiry, on the same
+    connection or a new one, prompts again. Backoff per identity key: 1 min, doubling per further
+    Deny, cap 30 min. App restart resets it.
+  - **Global prompt limit:** at most 3 client-approval sheets per 5 min app-wide, regardless of
+    identity; over it → `not_approved` (retry time given) without a sheet. Rationale: identity keys
+    of unsigned binaries are trivially changed (copy to a new path), so per-identity backoff alone
+    doesn't stop a prompt loop.
+  - Same-user processes are not a security boundary on macOS (pid reuse, ptrace, an attacker
+    running the real client); this is consent, not authentication.
   - Approval is shown and recorded in Rust; the webview has no API to approve.
-  - Concurrent first calls on one connection wait for the same decision; one alert at a time
-    app-wide (others queue, per connection, outside the webview FIFO).
+  - Concurrent first calls on one connection wait for the same decision.
+- **Client identity.** <a id="client-identity"></a>
+  - Peer pid from the kernel (`peer_cred()`). The peer **is the shim** iff its argv (kernel,
+    `sysctl KERN_PROCARGS2`) is `[_, "--mcp"]` **and** it carries Shrike's code-signing identifier
+    (`SecCodeCopyGuestWithAttributes` + `SecCodeCopySigningInformation`) — or, for unsigned/ad-hoc
+    dev builds, its executable's file name equals ours. Not an exact-path compare: a translocated
+    or second copy of Shrike is still recognised. If the peer is the shim, the client is the shim's
+    parent (`proc_pidinfo(PROC_PIDTBSDINFO).pbi_ppid`); else the peer itself, labelled "connected
+    directly".
+  - Shown: display name (outermost `.app` bundle name, else executable file name) **plus the full
+    canonical executable path** (`proc_pidpath`, middle-truncated to 120 chars) **plus the signer**:
+    Team ID and signing identifier, or "ad-hoc signed" / "unsigned".
+  - Backoff key: `team-id:signing-id` for validly signed clients, `apple:signing-id` for Apple
+    platform binaries (no Team ID) — neither can be forged by copying;
+    otherwise `unsigned:<canonical exe path>` — documented as bypassable by copying, which is why
+    the global prompt limit exists.
+  - `clientInfo` fields (`name`, `title`, `version`) are untrusted: each capped at 64 chars, C0/C1
+    controls, bidi controls (U+202A–202E, U+2066–2069, U+200E/F) and line/paragraph separators
+    removed, rendered inside quotes after “calls itself”.
+- **Consent queue.** <a id="consent-queue"></a> One sheet at a time (one window); pending consent
+  requests (client approval or path consent) queue FIFO, outside the webview queue.
+  - Each request has a 60 s budget from enqueue (matching the ~60 s client tool timeout). Expiry
+    while queued or shown → the sheet is dismissed (`endSheet`) or dequeued; approval →
+    `not_approved` (retryable, no backoff), path → `user_cancelled`.
+  - Cancel or disconnect of the requesting call withdraws it the same way. A decision is recorded
+    (approval, #6 grant) only if the call is still live at the moment of the click — checked
+    atomically with the click handler — so a stale sheet can never grant.
+  - Calls that need no sheet never wait on this queue.
 - **Alert presentation (focus-safe).** Native `NSAlert` (via `objc2-app-kit`, already in the
   dependency tree) shown as a **sheet on the main window**, never activating the app:
   - **Deny / Cancel is the default button** (Return) and also bound to Escape; Allow / Open has no
@@ -212,8 +249,9 @@ shim → app  {"type":"cancel","id":7}
      sheet. (An approved client can learn whether a path exists; accepted: it is already approved.)
   3. Extension of the **canonical** path ∈ `md`, `markdown`, `mdown`, `txt` (case-insensitive) →
      else `not_allowed`. A `notes.md → ~/.aws/credentials` symlink is `not_allowed`.
-  4. Already granted (#6, canonical path) → open. Else a second sheet: “**Claude Code** wants to
-     open `/canonical/path.md` in Shrike.” — **Cancel** (default) / **Open**. Open records an MCP
+  4. Already granted (#6, canonical path) → open. Else a path sheet (via the consent queue):
+     “**Claude Code** — `<full exe path>` wants to open `/canonical/path.md` in Shrike.” —
+     **Cancel** (default) / **Open**. Open records an MCP
      grant (read + write, exact canonical path, app-session lifetime) in the #6 table.
   - Rationale: Claude Desktop has no file access of its own; without per-path consent Shrike would
     be a file-reading proxy.
@@ -232,10 +270,12 @@ shim → app  {"type":"cancel","id":7}
   recovery (#11) keeps the snapshot's id. `revision` = integer bumped on every text change (human
   or agent) and never reused for an id. Consequence: after Reload an agent's held revision is
   stale (`stale_revision`); after New/Open its id is wrong (`wrong_document`).
-- **Paths are canonical everywhere.** The document's `path` is the canonical path for every entry
-  point (Open/Save dialogs after #6 canonicalize what the panel returns — for Save As of a new
-  file: canonical parent + file name; CLI/Finder already do). So `open_file`'s "already open"
-  check is a plain string compare of canonical forms.
+- **Paths are canonical everywhere.** The document's `path` is `realpath` of the file for every
+  entry point: CLI/Finder (already), Open dialog (canonicalize what the panel returns), and Save /
+  Save As — **after the write succeeds**, `path = realpath(written path)`, so saving onto an
+  existing symlink `/d/notes.md → real.md` yields `/d/real.md`. So `open_file`'s "already open"
+  check is a plain string compare of canonical forms. Owner: #6 if it lands first with this
+  (requirement handed to #6); otherwise #9 does it (plan Task 6).
 - **Offsets (#8):** UTF-16 code units into the in-memory `\n`-only, BOM-free text (what
   `doc.ts` decodes) — never on-disk bytes or code points. An offset inside a surrogate pair is
   `out_of_range`.
@@ -256,8 +296,9 @@ Results:
 
 Server `instructions` (sent in `initialize`): “Shrike edits one open markdown document. Call
 get_document first; it returns at most 16 000 characters from `from` (default 0) — page with
-`from = to` of the previous reply while `hasMore` is true, or read only the part you need. Pass
-documentId and revision to edit_document. Prefer oldText/newText edits with enough context to
+`from = to` of the previous reply while `hasMore` is true, passing the first page's `revision` on
+every later page; on stale_revision start again from 0. Offsets are only valid for the revision
+they were read at. Pass documentId and revision to edit_document. Prefer oldText/newText edits with enough context to
 be unique. On stale_revision, call get_document again. Edits are not saved to disk — the user
 saves. While a file is open in Shrike, edit it through these tools, not by writing the file.”
 
@@ -266,7 +307,7 @@ saves. While a file is open in Shrike, edit it through these tools, not by writi
 | Limit | Value | Over it |
 |---|---|---|
 | `get_document` default window | 16 000 UTF-16 units | (paging) |
-| `get_document` max window (`maxLength`) | 32 000 units | `invalid_arguments` |
+| `get_document` window (`maxLength`) | 2–32 000 units | `invalid_arguments` |
 | `selection.ranges` returned | first 100 (+ `rangeCount`) | truncated, `rangeCount` tells |
 | `selection.mainText` | first 2 000 units (+ `mainTextTruncated`) | truncated |
 | `edit_document` edits | 1–100 | `invalid_arguments` |
@@ -286,7 +327,8 @@ Input:
   "type": "object",
   "properties": {
     "from":      { "type": "integer", "minimum": 0, "description": "UTF-16 offset; default 0" },
-    "maxLength": { "type": "integer", "minimum": 1, "maximum": 32000, "description": "default 16000" }
+    "maxLength": { "type": "integer", "minimum": 2, "maximum": 32000, "description": "default 16000" },
+    "revision":  { "type": "integer", "minimum": 0, "description": "when paging: the revision of the first page" }
   },
   "additionalProperties": false
 }
@@ -311,12 +353,13 @@ Output:
     "text":       { "type": "string", "description": "text in [from, to)" },
     "selection": {
       "type": "object",
-      "required": ["main", "rangeCount", "ranges", "mainText", "mainTextTruncated"],
+      "required": ["rangeCount", "ranges", "mainText", "mainTextTruncated"],
       "additionalProperties": false,
       "properties": {
-        "main":       { "type": "integer", "minimum": 0, "description": "index of the main range" },
-        "rangeCount": { "type": "integer", "minimum": 1 },
-        "ranges": { "type": "array", "maxItems": 100, "items": {
+        "rangeCount": { "type": "integer", "minimum": 1, "description": "ranges in the whole selection" },
+        "ranges": { "type": "array", "minItems": 1, "maxItems": 100,
+          "description": "ranges[0] is the main range; then the others in document order, up to 100 in total",
+          "items": {
           "type": "object", "required": ["anchor", "head"], "additionalProperties": false,
           "properties": { "anchor": { "type": "integer", "minimum": 0 }, "head": { "type": "integer", "minimum": 0 } } } },
         "mainText":          { "type": "string", "description": "first 2000 units of the main range" },
@@ -328,7 +371,13 @@ Output:
 ```
 
 - `to = min(from + maxLength, length)`, moved back by one if it would split a surrogate pair.
-- Errors: `out_of_range` (`from > length`, or inside a surrogate pair), `busy`.
+  With `maxLength ≥ 2` the window is never empty while `from < length`, so paging always makes
+  progress (`to > from` whenever `hasMore` was true).
+- `revision` given and ≠ current → `stale_revision` (restart paging from 0). All pages of one read
+  share one revision; edits (offset or text) use that revision.
+- Explicit `null` for an optional field is `invalid_arguments` (same as the schema).
+- Errors: `out_of_range` (`from > length`, or inside a surrogate pair), `stale_revision`, `busy`,
+  `closing`.
 
 ### `edit_document`
 
@@ -400,15 +449,33 @@ Semantics:
     `ambiguous_match`. Message gives the count.
   - `overlapping_edits` — two resolved ranges overlap (touching is fine; equal insertion points
     keep input order).
+  - `closing` — quit was approved; the editor is frozen. Checked first, before `busy`, for every
+    tool.
   - `busy` — a controller action (Open/Save dialog, save guard, load, save in flight) is running
-    or queued, the app is starting, the deadline passed, or an IME composition didn't end in 1 s.
-  - `closing` — quit was approved; the editor is frozen.
+    or queued, the app is starting, the deadline passed (checked after resolution, right before
+    dispatch), or an IME composition didn't end in 1 s.
 - Applied as **one CodeMirror transaction**: `isolateHistory: "full"`, `userEvent: "input.mcp"`
   — exactly one undo step that never merges with human typing (#8).
 - Dirty against the last save like any edit: title gets `•`, and the existing guards (⌘W, ⌘Q, red
   close, New, Open, Finder open; Dock quit once #7 lands) prompt as for typed text. #11 snapshots
   it once #11 lands.
 - User selection is mapped through the change (CodeMirror default); the view does not scroll.
+- **Agent edits are visible until saved** (ruling: direct apply stays, but never silently):
+  - Each applied edit's ranges get an `cm-agent-edit` highlight (inserted/replaced text) or a
+    zero-width `⌫` marker widget (pure deletion), kept in a CodeMirror `StateField` and mapped
+    through every later change; a range that collapses to empty (e.g. undone, or the user deleted
+    it) is dropped. Marks show in both rendered and source view.
+  - The window title shows `name.md • — edited by agent` while any mark exists.
+  - Marks clear on a successful save (the user saw and saved them) and when the document becomes
+    clean again (undo back to the saved text). Undo of an agent edit removes its marks: the undone
+    insertion collapses to empty and is dropped; a deletion marker is dropped when a transaction
+    with `userEvent` `"undo"` changes text at its position (the re-insertion).
+  - **Edit → Next Agent Change** (`⌥⌘]`) / **Previous** (`⌥⌘[`) scroll to and select the next
+    mark, so off-screen edits are findable before saving.
+  - Cost: mapping a `RangeSet` per transaction is O(marks), no IPC — the keystroke-path rule holds;
+    no field state when there are no marks.
+  - Not persisted: #11 recovery restores text without marks (title marker gone) — stated in
+    README.
 
 ### `open_file`
 
@@ -446,28 +513,34 @@ Output:
 Semantics:
 
 1. Path checks and consent as in [Permissions](#permissions) (Rust, outside the webview FIFO).
-2. Webview, against the deadline: canonical path equals the open document's path → return the
-   current id/revision with `alreadyOpen: true` (even if dirty — nothing is reloaded). Else
-   `controller.isBusy()` → `busy`; dirty → `dirty`; else load via the controller's internal load
-   path (no Save prompt, no error sheet).
-3. Read failure (not UTF-8, I/O) → `open_failed` with the reader's message; the current document
-   is untouched. No error sheet for agent-initiated opens (the agent gets the message).
-4. Success → fresh `documentId`; #10 records the file identity as for any Open.
+2. Webview `controller.openForAgent(path, deadlineMs)`:
+   1. `closing` → `closing`. Canonical path equals the open document's path → current
+      id/revision with `alreadyOpen: true` (even if dirty — nothing is reloaded).
+   2. `isBusy()` → `busy`; dirty → `dirty`. Otherwise it runs as a controller action (user
+      actions queue behind it) and records `approved = (documentId, revision)`.
+   3. Read the file. Failure (missing, not UTF-8, I/O) → `open_failed` with the reader's
+      message, document untouched, **no error sheet**.
+   4. After the read, synchronously, immediately before replacing: `closing` → `closing`;
+      deadline passed → `busy`; `(documentId, revision) ≠ approved` (the user typed, or anything
+      else changed the text during the read) → `dirty` if now dirty, else `busy`. The buffer is
+      kept, and **no Save prompt** is ever raised (unlike `doRead`'s typing-during-read path).
+   5. Else load (decode, fresh `documentId`, #10 identity recorded as for any Open).
 
 ### Not in v1
 
 `save`, `get_recent_files` (deferred per #9), resources, prompts, document-change notifications
-(`listChanged` is not advertised; the tool list is static), markers for agent-edited ranges,
-proposal/review mode.
+(`listChanged` is not advertised; the tool list is static), proposal/review mode, persisting
+agent-edit marks.
 
 ## Schemas and validation
 
 - The JSON above is the **single source**: #9 stores it as `src-tauri/src/mcp/schemas/*.json`,
-  serves it verbatim in `tools/list` (`include_str!`), and a test checks the files equal the
-  blocks in this spec.
+  serves it in `tools/list` (`include_str!`, parsed), and tests check semantic JSON equality between
+  the files, the blocks in this spec and what `tools/list` returns.
 - Runtime validation uses serde structs, one struct per edit variant, each
   `#[serde(deny_unknown_fields)]`, combined `#[serde(untagged)]`, plus explicit checks for what
-  serde doesn't express (1–100 edits, non-empty `oldText`, `maxLength` range, size limits).
+  serde doesn't express (1–100 edits, non-empty `oldText`, `maxLength` 2–32 000, size limits).
+  Optional fields use a deserializer that rejects explicit `null`, matching the schema.
   A dev-only `jsonschema` test runs a corpus of valid and invalid arguments through both the
   schema and the serde path and requires identical accept/reject decisions.
 
@@ -477,19 +550,19 @@ proposal/review mode.
 |---|---|---|
 | `not_running` | yes | Shrike not running / socket gone |
 | `protocol_mismatch` | no | Shim and app versions differ — restart the MCP server |
-| `not_approved` | no | User denied this client (backoff per [Permissions](#permissions)) |
-| `busy` | yes | Starting, controller action running, deadline passed, or IME composing |
-| `closing` | no | App is quitting |
+| `not_approved` | yes, after the time in the message | Denied (backoff), global prompt limit, or approval sheet timed out |
+| `busy` | yes | Starting, controller action running, deadline passed, IME composing, or text changed during an agent open |
+| `closing` | no | App is quitting (checked before `busy` for every tool) |
 | `invalid_arguments` | no | Schema violation or relative path |
 | `too_large` | no | Over a size limit |
 | `wrong_document` | no | Document replaced (New/Open) since read |
-| `stale_revision` | yes (after re-read) | Text changed (or Reload) since read |
+| `stale_revision` | yes (after re-read) | Text changed (or Reload) since read, incl. between pages |
 | `out_of_range` | no | Bad offsets |
 | `no_match` / `ambiguous_match` | no | `oldText` occurs 0 / >1 times |
 | `overlapping_edits` | no | Resolved ranges overlap |
 | `not_allowed` | no | Canonical path's extension not openable |
 | `dirty` | yes (after user saves) | `open_file` would discard unsaved changes |
-| `user_cancelled` | no | User cancelled a consent alert |
+| `user_cancelled` | no | User cancelled a path sheet, or it timed out (60 s) |
 | `open_failed` | no | Path missing or file unreadable |
 | `outcome_unknown` | no | Edit/open sent but no reply in time — re-read to check |
 | `internal` | no | Bug; nothing was changed |
@@ -515,10 +588,13 @@ proposal/review mode.
 | Dock → Quit, logout, AppleScript `quit` prompt | **no** — lost, like typed text (README known limitation) | yes | yes |
 | Survives crash / forced quit | **no** | no | yes (snapshot) |
 
-- #9 may ship before #7/#11. Its README MCP section links the known limitations.
-- Gate: #7's and #11's manual/automated checks each add an "agent edit" case (dirty via
-  `edit_document`, then Dock quit / forced termination). When both pass, the full promise holds;
-  until then the README says it doesn't.
+- #9 may ship before or after #7/#11. Its README MCP section links the known limitations.
+- Gate, per issue, whichever merges second does the check:
+  - #7/#11 already merged when #9 lands → #9 runs the agent-edit case itself (dirty via
+    `edit_document`, then Dock quit / forced termination and relaunch) and drops that README line.
+  - #9 lands first → the README keeps the line, and #9's PR notes ask for the agent-edit case to
+    be added to #7's/#11's acceptance; the line is dropped by that issue's PR once the case passes.
+- Until both lines are gone the README says the full promise doesn't hold.
 
 ## Setup (README, done in #9)
 
@@ -534,21 +610,29 @@ built bundle in #9).
 ## Testing (done in #9)
 
 - Rust unit: bridge codec and caps, version mismatch, forged `hello` fields ignored, peer
-  identity derivation, lock + stale socket + pre-existing 0755 `mcp/` dir tightened, FIFO,
-  consent state machine and Deny backoff (fake alert), grant recording, deadline/outcome_unknown.
+  identity derivation (shim detection without path equality, signer key, clientInfo sanitizing),
+  lock + stale socket + pre-existing 0755 `mcp/` dir tightened, FIFO, consent queue (timeout,
+  withdraw on cancel/disconnect, no grant after cancel), Deny backoff + re-prompt on the same
+  connection + global limit (fake alert, fake clock), grant recording, deadline/outcome_unknown.
 - Rust conformance (rmcp client against the shim over in-memory pipes, fake app link):
   2026-07-28 `server/discover` → `-32022` with `supported`; `initialize` at `2025-11-25` and
   `2025-06-18` echoed; `2024-11-05` → `2025-11-25`; `tools/list` byte-equal to the schema files;
   every success validates against its `outputSchema`; every error code reaches the client as
-  `isError` text; `not_running` with no socket.
+  `isError` text; `not_running` with no socket. Schema comparisons are semantic JSON equality
+  (rmcp re-serializes schema maps with sorted keys).
 - TS unit (Vitest, fake host): edit resolution incl. overlapping matches, every validation error
   with no mutation, one undo step, dirty after edit, CRLF and non-BMP files, stale after typing /
-  Reload, wrong_document after New/Open, `busy` while a controller action runs, deadline expiry,
-  always-reply on exceptions, paging and truncation.
+  Reload, wrong_document after New/Open, `busy` while a controller action runs, deadline expiry
+  (on entry, after slow resolution, after a slow read), typing during an agent open's read → `dirty`
+  with buffer kept and no Save prompt, `closing` before `busy`, always-reply on exceptions, paging
+  (revision mismatch, emoji at the window boundary with `maxLength` 2), main range first, agent-edit
+  marks (added, mapped, dropped on undo, cleared on save/clean, title marker, next/previous).
 - Manual matrix: Claude Code, Cursor, Claude Desktop (versions recorded in README) × {app not
-  running, Deny (+ backoff), Return/Escape while typing in another app don't approve, get + edit +
-  ⌘Z, edit after typing (stale), open_file with dirty buffer → `dirty`, symlinked `.md` →
-  `not_allowed`}; record the negotiated version from each client's MCP log.
+  running, Deny (+ backoff, re-prompt after expiry on the same session), Return/Escape while
+  typing in another app don't approve, get + edit + ⌘Z, agent edit off-screen → title marker +
+  ⌥⌘] finds it + marks cleared by ⌘S, edit after typing (stale), open_file with dirty buffer →
+  `dirty`, symlinked `.md` → `not_allowed`, client cancels while its path sheet is pending → sheet
+  disappears, nothing granted}; record the negotiated version from each client's MCP log.
 
 ## Open questions
 

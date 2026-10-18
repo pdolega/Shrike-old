@@ -6,7 +6,7 @@
 
 **Architecture:** `shrike --mcp` (same binary, no Tauri init) is an rmcp stdio server pinned to MCP `2025-11-25`, serving hand-written schemas. It forwards each `tools/call` over a 0600 Unix socket (bridge protocol v1) to the running app. The app takes the peer's uid/pid from the kernel, asks the user to approve the client (focus-safe sheet, outside the webview queue), records #6 grants for `open_file`, and hands approved work FIFO to the webview with a deadline; the webview resolves/validates/applies it against the #8 bridge and the `DocumentController`, and always replies.
 
-**Tech Stack:** Rust (Tauri 2.12, `rmcp` =3.5.1, tokio, serde/serde_json, async-trait, futures, libc, objc2/objc2-app-kit), TypeScript + CodeMirror 6, Vitest.
+**Tech Stack:** Rust (Tauri 2.12, `rmcp` =3.5.1, tokio, serde/serde_json, async-trait, futures, libc, objc2/objc2-app-kit, Security.framework FFI), TypeScript + CodeMirror 6, Vitest.
 
 **Spec:** `docs/specs/2026-10-18-mcp-design.md` — every behaviour below is defined there; this plan does not redefine it.
 
@@ -14,11 +14,11 @@
 
 | Issue | What this plan uses |
 |---|---|
-| #6 | Rust grant table: `grants.check(canonical, Access::ReadWrite) -> bool`, `grants.add(canonical, GrantKind::File { read: true, write: true }, Source::Mcp)`. **Dialog commands return canonical paths** (Save As of a new file: canonical parent + name), so `controller.path` is canonical for every entry point. If names differ, adapt Task 7 only. |
+| #6 | Rust grant table: `grants.check(canonical, Access::ReadWrite) -> bool`, `grants.add(canonical, GrantKind::File { read: true, write: true }, Source::Mcp)`. If names differ, adapt Task 7 only. Canonical document paths (Open dialog result canonicalized; after Save/Save As, `realpath` of the written path) are a requirement handed to #6; if #6 lands without it, Task 6a does it here. |
 | #8 | `src/bridge.ts`: `docInfo(): { documentId, revision }`, `applyChanges(documentId, revision, changes: {from,to,insert}[], userEvent: string): { revision } \| BridgeError` (atomic, `isolateHistory: "full"`). New/Open mint ids; Reload keeps the id with a fresh revision (per #10/#11). |
 | #10 | Nothing new; agent `open_file` uses the controller's internal load path, which records identity as for any Open. |
 
-**Not prerequisites — staged guarantees** (spec "Guarantees by stage"): #9 may land before #7 and #11. Until both land, the README MCP section states that agent edits, like typed text, are lost on Dock/AppleScript quit and on crash. The gate is in Task 9.
+**Not prerequisites — staged guarantees** (spec "Guarantees by stage"): #9 may land before or after #7 and #11. Until both are verified with an agent-edit case, the README MCP section states that agent edits, like typed text, are lost on Dock/AppleScript quit and on crash. The gate (who runs the check, depending on merge order) is in Task 9.
 
 ## Global Constraints
 
@@ -26,9 +26,11 @@
 - Shim stdout carries only MCP JSON lines; all logs to stderr.
 - `supported_protocol_versions = [V_2025_06_18, V_2025_11_25]`, `get_info().protocol_version = V_2025_11_25`; **no `discover` override** — rmcp's inline version gate answers the 2026-07-28 probe with `-32022` (verified with Claude Code 2.1.302).
 - `rmcp = "=3.5.1"` exact, features `server`, `transport-io` only (no macros — schemas are hand-written).
-- MSRV: `rust-version = "1.88"` in `Cargo.toml` (rmcp's); CI/dev toolchain may be newer.
+- MSRV: `rust-version` = the maximum `rust_version` over the locked dependency graph (today **1.90**: tauri 2.12.x, tauri-plugin-dialog 2.8.3; rmcp is 1.88). Recomputed in Task 1 after adding dependencies.
 - Webview never gets an API to approve clients or add grants.
-- Agent actions never raise a Save prompt or error sheet; consent sheets default to Deny/Cancel and never activate the app.
+- Agent actions never raise a Save prompt or error sheet; consent sheets default to Deny/Cancel, never activate the app, and are withdrawn when their call is cancelled or times out.
+- Every webview mutation re-checks `closing`, the deadline and (for opens) the approved `(documentId, revision)` in the same synchronous block as the `dispatch`/`load`.
+- Agent edits are always marked (highlight + title marker) until saved or undone.
 - Each task ends green: `npm test`, `npm run build`, `(cd src-tauri && cargo test)`, `cargo clippy -- -D warnings`.
 - **Git: do not commit unless the user explicitly asks.**
 
@@ -45,17 +47,20 @@ src-tauri/
   src/mcp/wire.rs             # Task 2: bridge protocol v1 + line codec (2 MiB cap)
   src/mcp/shim.rs             # Task 3: ServerHandler, SocketLink (writer + reader task)
   src/mcp/endpoint.rs         # Task 4: dir/lock/socket, peer check, connections, FIFO
-  src/mcp/identity.rs         # Task 5: kernel-derived client identity
-  src/mcp/consent.rs          # Task 5: Consent trait, NSAlert sheet impl, approval state, Deny backoff
+  src/mcp/identity.rs         # Task 5: kernel-derived client identity, signer, clientInfo sanitizing
+  src/mcp/consent.rs          # Task 5: Consent trait, NSAlert sheet impl, consent queue, approvals, backoff, global limit
   src/mcp/frontend.rs         # Task 6: Rust ⇄ webview request/reply, deadlines, ready gate
   src/mcp/open.rs             # Task 7: open_file policy (absolute, canonicalize, ext, grant)
   tests/shim_stdio.rs         # Task 3: spawn binary with --mcp
   tests/schema_corpus.rs      # Task 2: jsonschema vs serde agreement
 src/
   agentEdits.ts (+ .test.ts)  # Task 6: resolve oldText/range edits → changes (pure)
+  agentMarks.ts (+ .test.ts)  # Task 6: StateField of agent-edit marks, title flag, next/previous commands
   mcp.ts (+ .test.ts)         # Task 6: "mcp-request" handler → bridge/controller → mcp_reply
   controller.ts (+ test)      # Task 6: isBusy(), openForAgent(path)
-  main.ts                     # Task 8: installMcp then mcp_ready
+  main.ts                     # Task 8: installMcp then mcp_ready; title marker
+src-tauri/src/menu.rs         # Task 8: Edit → Next/Previous Agent Change
+src-tauri/src/files.rs        # Task 6a (only if #6 didn't): canonical path after write
 README.md                     # Task 9
 ```
 
@@ -65,13 +70,14 @@ README.md                     # Task 9
 
 **Files:** `src-tauri/Cargo.toml`, `src-tauri/src/mcp/mod.rs`, `src-tauri/src/lib.rs` (`pub mod mcp;` only).
 
-- [ ] Add to `[package]`: `rust-version = "1.88"`.
+- [ ] Add to `[package]`: `rust-version = "1.90"` (then recompute, below).
 - [ ] Add:
   ```toml
   rmcp = { version = "=3.5.1", default-features = false, features = ["server", "transport-io"] }
   tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "sync", "time"] }
   serde = { version = "1", features = ["derive"] }
   serde_json = "1"
+  tokio-util = "0.7"          # CancellationToken (0.7.20 already locked)
   async-trait = "0.1"
   futures = "0.3"
   libc = "0.2"
@@ -82,7 +88,8 @@ README.md                     # Task 9
   ```
   (`objc2*`, `block2`, `libc`, `tokio`, `serde_json` are already in `Cargo.lock` via Tauri at 0.6.5 / 0.3.2 / 0.6.2 / 0.2.191 / 1.53.3 / 1.0.154 — keep those versions.)
   `[dev-dependencies]`: `rmcp = { version = "=3.5.1", features = ["client", "transport-async-rw"] }`, `jsonschema = "0.59"`, `tempfile = "3"`.
-- [ ] `cargo check` and `cargo +1.88 check` (install with `rustup toolchain install 1.88` if absent; if the Homebrew toolchain can't, record that and rely on rmcp's own MSRV claim).
+  Security.framework (`SecCodeCopyGuestWithAttributes`, `SecCodeCopySigningInformation`, `SecCodeCheckValidity`) via a small `extern "C"` block with `#[link(name = "Security", kind = "framework")]` (`security-framework-sys` is not in the lock today; don't add it just for three functions).
+- [ ] Recompute MSRV: `cargo metadata --format-version 1` → max `rust_version` over `packages`; set `rust-version` to it. Then `cargo check` and `cargo +<that version> check` (`rustup toolchain install <v>`). If no rustup toolchain is available, say so in the PR and don't claim an MSRV check ran.
 - [ ] Record release bundle size delta (`npx tauri build --bundles app`) for the README.
 
 Tests: build only.
@@ -100,7 +107,12 @@ pub const MAX_RANGES: usize = 100; pub const MAIN_TEXT_MAX: u32 = 2_000;
 pub const MAX_EDITS: usize = 100; pub const EDIT_TEXT_MAX: usize = 200_000; // UTF-16 units, Σ all strings
 
 #[derive(Deserialize)] #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct GetDocumentArgs { pub from: Option<u64>, pub max_length: Option<u32> }
+pub struct GetDocumentArgs {
+    #[serde(default, deserialize_with = "no_null")] pub from: Option<u64>,
+    #[serde(default, deserialize_with = "no_null")] pub max_length: Option<u32>,   // 2..=32000
+    #[serde(default, deserialize_with = "no_null")] pub revision: Option<u64>,
+}
+fn no_null<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error>; // present null → error
 #[derive(Deserialize)] #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct TextEdit { pub old_text: String, pub new_text: String }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)]
@@ -111,7 +123,7 @@ pub enum Edit { Text(TextEdit), Range(RangeEdit) }
 pub struct EditDocumentArgs { pub document_id: String, pub revision: u64, pub edits: Vec<Edit> }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)]
 pub struct OpenFileArgs { pub path: String }
-pub trait Validate { fn validate(&self) -> Result<(), ToolError>; } // counts, non-empty oldText/path, maxLength 1..=32000, EDIT_TEXT_MAX → too_large
+pub trait Validate { fn validate(&self) -> Result<(), ToolError>; } // counts, non-empty oldText/path, maxLength 2..=32000, EDIT_TEXT_MAX → too_large
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)] #[serde(rename_all = "snake_case")]
 pub enum ErrorCode { NotRunning, ProtocolMismatch, NotApproved, Busy, Closing, InvalidArguments, TooLarge,
@@ -139,8 +151,8 @@ pub async fn write_msg<T: Serialize>(w: &mut (impl AsyncWrite + Unpin), m: &T) -
 
 Tests:
 - [ ] `schemas_match_spec`: parse the spec markdown, extract the six JSON blocks under each tool heading, compare with the files (semantic JSON equality).
-- [ ] `tools/list` JSON from `tools()` embeds the files byte-for-byte (`inputSchema`/`outputSchema`).
-- [ ] `schema_corpus.rs`: ~40 argument cases (valid; `edits: []`; 101 edits; `{oldText:"a",newText:"b",from:1}`; `{oldText:""}`; `{from:-1}`; `maxLength: 0` / `32001`; extra top-level field; missing `revision`; `path: ""`) → `jsonschema` decision == serde+`validate()` decision. (Size limit `too_large` is serde-only: tested separately.)
+- [ ] `tools/list` JSON from `tools()`: each `inputSchema`/`outputSchema` is semantically equal (`serde_json::Value` ==) to its file — not byte-equal: rmcp stores schemas as maps and re-serializes with sorted keys.
+- [ ] `schema_corpus.rs`: ~40 argument cases (valid; `edits: []`; 101 edits; `{oldText:"a",newText:"b",from:1}`; `{oldText:""}`; `{from:-1}`; `maxLength: 0` / `32001`; extra top-level field; missing `revision`; `path: ""`; `{"from":null}`; `{"maxLength":null}`; `{"revision":null}`; `maxLength: 1`) → `jsonschema` decision == serde+`validate()` decision. (Size limit `too_large` is serde-only: tested separately.)
 - [ ] Wire: round-trip each message; unknown `type` rejected; `hello` with extra `ppid` parses and the field is dropped; a 2 MiB + 1 line → `WireError::TooLarge` on read; `write_msg` refuses an oversize message.
 - [ ] Worst-case sizing: build a `get_document` reply with 32 000 units of `"\u{1}"` (escapes to 6 bytes) in `text` and 2 000 in `mainText`, 100 ranges → serialized < `LINE_MAX`; same for a 200 000-unit `edit_document` call.
 
@@ -191,7 +203,7 @@ pub fn run_stdio() -> i32;       // current-thread tokio runtime, serve(stdio())
 
 Tests (rmcp client over `tokio::io::duplex`, `FakeLink`; socket tests against a fake app on a temp socket):
 - [ ] Request with `_meta.protocolVersion = "2026-07-28"` to `server/discover` → error code `-32022`, `data.supported == ["2025-06-18","2025-11-25"]` (mirrors the verified Claude Code exchange); then `initialize` `2025-11-25` → `2025-11-25`; `2025-06-18` echoed; `2024-11-05` → `2025-11-25`.
-- [ ] `tools/list` → tool schemas equal the schema files; annotations present.
+- [ ] `tools/list` → tool schemas semantically equal the schema files; annotations present.
 - [ ] Each tool: success → `structuredContent` validates against its `outputSchema` (`jsonschema`) and the text item equals it; each `ErrorCode` → `isError: true`, text `"<code>: …"`, no `structuredContent`.
 - [ ] Bad args → `invalid_arguments` / `too_large`, link not called. Unknown tool → JSON-RPC error.
 - [ ] `SocketLink`: no socket → `not_running`; fake app starts later → next call succeeds; two concurrent calls whose replies arrive in reverse order each get their own result; `cancel` while the first call is pending is written immediately (fake app sees `Cancel{id}` before replying) with the right bridge id; fake app closes → pending call `not_running`.
@@ -222,8 +234,8 @@ pub fn spawn(listener: std::os::unix::net::UnixListener, handler: Arc<dyn Handle
 
 - [ ] `bind` is called synchronously in Tauri `setup` (before the webview can issue file commands, so the temporary umask can't affect a save); `spawn` runs on `tauri::async_runtime`.
 - [ ] Per connection: `peer_cred()`; uid ≠ euid → close. Read `Hello` (5 s timeout); `proto != PROTO` → `Error{protocol_mismatch}` + close; else `Welcome`.
-- [ ] Each `Call` is handled in its own task: `handler.admit` (may wait on a consent sheet) → push to the app-wide FIFO `mpsc` → single worker runs `handler.run` → write `Result`. Every path writes exactly one `Result` unless the call was cancelled.
-- [ ] `Cancel`: a job still in the FIFO is skipped by the worker; an admitted-but-waiting call is dropped when its decision arrives; a running job finishes (deadline covers it), reply dropped.
+- [ ] Each `Call` is handled in its own task with a `CancellationToken` (cancelled by `Cancel{id}` or connection close): `handler.admit(conn, tool, args, token)` (may wait on the consent queue) → push to the app-wide FIFO `mpsc` → single worker runs `handler.run` → write `Result`. Every path writes exactly one `Result` unless the call was cancelled.
+- [ ] `Cancel` / disconnect: a call waiting for consent is withdrawn by the consent queue (Task 5); a job still in the FIFO is skipped by the worker; a running job finishes (deadline covers it), reply dropped.
 - [ ] Re-validate args with Task 2 (`Validate`).
 - [ ] Any setup failure (dir check, lock held, path too long, bind) → log to stderr, MCP disabled, app runs normally.
 
@@ -232,7 +244,7 @@ Tests (base dir under `/tmp` — short `sun_path`):
 - [ ] Second `bind` → `LockHeld`; after dropping the first, a stale `shrike.sock` is replaced; socket mode 0600; overlong path → `PathTooLong`.
 - [ ] Wrong proto → `protocol_mismatch` then EOF.
 - [ ] `peer_cred()` on a test connection reports this process's uid and pid.
-- [ ] FIFO: two connections' calls run in admission order, never concurrently; an `admit` blocked on a fake consent doesn't delay another connection's job.
+- [ ] FIFO: two connections' calls run in admission order, never concurrently; an `admit` blocked on a fake consent doesn't delay another (approved) connection's `get_document`/`edit_document`.
 - [ ] Cancel a queued job → `run` never called; disconnect → `handler.disconnected`.
 - [ ] A panicking/erroring `run` still yields a `Result` with `internal`.
 
@@ -244,11 +256,18 @@ Interfaces:
 
 ```rust
 // identity.rs
-pub struct ClientIdentity { pub exe: PathBuf, pub display: String, pub via_shim: bool }
-pub fn exe_of(pid: i32) -> Option<PathBuf>;     // proc_pidpath
+pub enum Signer { Team { team_id: String, signing_id: String }, ApplePlatform { signing_id: String }, AdHoc, Unsigned }
+pub struct ClientIdentity { pub exe: PathBuf, pub display: String, pub signer: Signer, pub via_shim: bool }
+impl ClientIdentity { pub fn backoff_key(&self) -> String; } // "team:<team>:<signing-id>" | "apple:<signing-id>" | "unsigned:<exe>" (ad-hoc counts as unsigned)
+pub fn exe_of(pid: i32) -> Option<PathBuf>;     // proc_pidpath, canonicalized
 pub fn parent_of(pid: i32) -> Option<i32>;      // proc_pidinfo(PROC_PIDTBSDINFO).pbi_ppid
+pub fn argv_of(pid: i32) -> Option<Vec<String>>; // sysctl KERN_PROCARGS2
+pub fn signer_of(pid: i32) -> Signer;           // SecCodeCopyGuestWithAttributes(kSecGuestAttributePid) + SecCodeCopySigningInformation (kSecCodeInfoTeamIdentifier, kSecCodeInfoIdentifier); validity checked with SecCodeCheckValidity
+pub fn is_shim(pid: i32, own: &SelfInfo) -> bool; // argv[1] == "--mcp" && (signing id == own signing id when both signed, else exe file name == own file name) — never exact path equality
 pub fn outer_app_bundle(exe: &Path) -> Option<String>; // outermost "*.app" component's name
-pub fn identify(peer_pid: i32, own_exe: &Path) -> Option<ClientIdentity>; // peer exe == own_exe → parent; else peer itself (via_shim=false)
+pub fn identify(peer_pid: i32, own: &SelfInfo) -> Option<ClientIdentity>; // is_shim → parent (via_shim); else peer itself
+pub fn sanitize_claim(s: &str) -> String;       // ≤ 64 chars; strip C0/C1, U+200E/F, U+202A–202E, U+2066–2069, U+2028/2029
+pub fn middle_truncate(path: &str, max: usize) -> String; // 120
 
 // consent.rs
 #[async_trait] pub trait Consent: Send + Sync {
@@ -257,19 +276,33 @@ pub fn identify(peer_pid: i32, own_exe: &Path) -> Option<ClientIdentity>; // pee
 }
 pub struct SheetConsent { app: AppHandle }  // NSAlert sheet on main window via objc2-app-kit, on the main thread (run_on_main_thread),
                                             // buttons [Deny|Cancel (Return + Escape), Allow|Open (no key equivalent)],
-                                            // beginSheetModalForWindow completion → oneshot; if !NSApp.isActive → requestUserAttention(Critical); never activate
-pub struct Approvals { per_conn: HashMap<ConnId, Approval>, denied: HashMap<PathBuf, Backoff> } // Backoff { until: Instant, next: Duration } 1 min → ×2 → 30 min cap
-pub async fn ensure_approved(conn: &ConnState, approvals: &Mutex<Approvals>, consent: &dyn Consent) -> Result<(), ToolError>;
+                                            // beginSheetModalForWindow completion → oneshot; if !NSApp.isActive → requestUserAttention(Critical); never activate;
+                                            // withdraw → NSWindow.endSheet(alert.window) with a "withdrawn" response
+pub struct ConsentQueue { /* FIFO of pending requests; one shown at a time */ }
+impl ConsentQueue {
+    /// Enqueue; resolves with the answer, or Withdrawn on token cancel / 60 s budget expiry.
+    /// The decision is applied via `on_yes` only if the token is still live at click time (checked under the queue lock).
+    pub async fn ask(&self, req: ConsentReq, token: CancellationToken, on_yes: impl FnOnce() + Send) -> Answer; // Yes | No | Withdrawn
+}
+pub enum ConnApproval { Unasked, Pending(Shared<…>), Allowed, DeniedUntil(Instant) }
+pub struct Approvals { per_conn: HashMap<ConnId, ConnApproval>, backoff: HashMap<String, Backoff>, recent_prompts: VecDeque<Instant> }
+    // Backoff { until, next }: 1 min → ×2 → 30 min cap; recent_prompts: ≤ 3 approval sheets per 5 min app-wide
+pub async fn ensure_approved(conn: &ConnState, approvals: &Mutex<Approvals>, queue: &ConsentQueue, clock: &dyn Clock, token: CancellationToken) -> Result<(), ToolError>;
+    // DeniedUntil(t) and now ≥ t → Unasked (re-prompt on the same connection)
 ```
 
-- [ ] Alert texts exactly as in the spec, including the grant-scope sentence. One sheet at a time app-wide (`tokio::sync::Mutex` around `Consent` calls); waiting sheets queue per connection.
-- [ ] Identity unavailable (pid gone) → display "unknown process", identity key = empty path (backoff still applies).
+- [ ] Alert texts exactly as in the spec: display name, full exe path (middle-truncated), signer, quoted sanitized `clientInfo`, grant-scope sentence.
+- [ ] Identity unavailable (pid gone) → display "unknown process", key `unsigned:?` (backoff and global limit still apply).
 
 Tests (`FakeConsent` counting calls, controllable answers):
 - [ ] First call prompts once; later calls on that connection don't; a new connection prompts again.
-- [ ] Deny → every call on that connection `not_approved`, handler not run; a new connection from the same identity within backoff → `not_approved` with no prompt; after backoff → prompts again; second Deny doubles; cap 30 min (use a fake clock).
+- [ ] Deny → calls on that connection `not_approved` with retry time, handler not run; a new connection with the same key within backoff → `not_approved`, no prompt; **after backoff the next call on the same connection prompts again**; second Deny doubles; cap 30 min (fake clock).
+- [ ] Global limit: 4th approval sheet within 5 min (four different keys) → `not_approved`, no sheet.
 - [ ] Two concurrent first calls on one connection → one prompt.
-- [ ] `identify(own pid, own exe)` → parent is the test runner (`via_shim = true`); `identify(own pid, other path)` → self (`via_shim = false`); a `hello` claiming another client changes only `claims`, not `ClientIdentity`.
+- [ ] Consent queue: B's sheet unanswered → A's path request waits; A cancelled → A's request removed (queued) or its sheet withdrawn (shown), `on_yes` never runs, no grant; 60 s budget expiry → Withdrawn → approval `not_approved` (no backoff) / path `user_cancelled`; a click racing a cancel never records a grant.
+- [ ] `identify`: spawn a child of the test binary with argv `[_, "--mcp"]` connecting to a test socket → `via_shim = true`, client = the test process; same child copied to another directory → still `via_shim` (no path equality); child without `--mcp` → `via_shim = false`; a `hello` claiming another client changes only the quoted claim.
+- [ ] `signer_of(own pid)` on the (ad-hoc/unsigned) test binary → `AdHoc` or `Unsigned`; `signer_of` of a spawned `/bin/sleep` (Apple platform binary, signing id `com.apple.sleep`, no Team ID) → `ApplePlatform`, key `apple:com.apple.sleep`.
+- [ ] `sanitize_claim`: 10 kB name → 64 chars; `"a\n\u202Eb"` → `"ab"`; `middle_truncate` keeps head and tail.
 - [ ] `outer_app_bundle("/Applications/Cursor.app/Contents/Frameworks/Cursor Helper (Plugin).app/Contents/MacOS/x")` → `"Cursor.app"`.
 - Manual (Task 9): Return and Escape while typing in Terminal don't approve; sheet appears without stealing focus; Dock bounces.
 
@@ -288,12 +321,23 @@ export function normalizeEol(s: string): string;                                
 export function countOccurrences(doc: string, needle: string, limit: number): { count: number; first: number }; // restarts at idx + 1 (overlaps count)
 export function resolveEdits(doc: Text, edits: AgentEdit[]): Change[] | EditError; // pre-edit coords, input order kept
 export function insertedRanges(changes: Change[]): { from: number; to: number }[];  // post-edit positions, input order
-export function readWindow(doc: Text, from: number, maxLength: number): { from: number; to: number; text: string } | EditError; // surrogate-safe
+export function readWindow(doc: Text, from: number, maxLength: number): { from: number; to: number; text: string } | EditError; // surrogate-safe; maxLength ≥ 2 ⇒ to > from when from < length
+
+// agentMarks.ts
+export const agentMarks: StateField<DecorationSet>;  // added from transactions with userEvent "input.mcp"; mapped; empty ranges dropped;
+                                                     // deletion markers dropped on "undo" transactions touching them; cleared by clearAgentMarks
+export const clearAgentMarks: StateEffectType<null>; // dispatched by the controller after a successful save and when the doc becomes clean
+export function hasAgentMarks(state: EditorState): boolean;
+export function nextAgentChange(view: EditorView): boolean; export function previousAgentChange(view: EditorView): boolean;
 
 // controller.ts additions
 isBusy(): boolean;                         // an exclusive() action is running or queued, or closing
 /** Agent open: no Save prompt, no error sheet. Same canonical path → "already_open". */
-openForAgent(path: string): Promise<"opened" | "already_open" | "busy" | "dirty" | { failed: string }>;
+openForAgent(path: string, deadlineMs: number, now?: () => number):
+  Promise<"opened" | "already_open" | "busy" | "dirty" | "closing" | { failed: string }>;
+  // spec open_file step 2: closing → already-open → busy/dirty → exclusive action: record (documentId, revision),
+  // read, then synchronously: closing / deadline / (id, revision) changed → closing | busy | dirty, else load.
+  // Never calls askSaveChanges or showError.
 
 // mcp.ts
 export type McpRequest = { reqId: number; op: "get_document" | "edit_document" | "open_file"; args: unknown; deadlineMs: number };
@@ -314,22 +358,34 @@ impl Frontend {
 #[tauri::command] pub fn mcp_ready(state: State<Arc<Frontend>>);   // called by main.ts only after installMcp resolved
 ```
 
-- [ ] `get_document`: `readWindow` with the spec defaults (window end clamped to `length`); `selection` first 100 ranges + `rangeCount`; `mainText` first 2 000 units (surrogate-safe) + `mainTextTruncated`; `dirty` from `controller.isDirty()`; `path` = `controller.path`.
-- [ ] `edit_document`, one synchronous block after any IME wait: `closing` → `closing`; `controller.isBusy()` → `busy`; `view.composing` → wait for `compositionend` up to min(1 s, deadline) then restart; `now() > deadlineMs` → `busy`; `documentId`/`revision` vs `bridge.docInfo()` → `wrong_document`/`stale_revision`; `resolveEdits` on normalized input; `bridge.applyChanges(..., "input.mcp")`.
-- [ ] `open_file`: deadline check, then `controller.openForAgent(path)` → result / `busy` / `dirty` / `open_failed`; return `docInfo()` + `length` + `alreadyOpen`.
+- [ ] Every op checks `closing` first (→ `closing`), then busy conditions.
+- [ ] `get_document`: `revision` given and ≠ current → `stale_revision`; `readWindow` with the spec defaults (window end clamped to `length`); `selection.ranges` = main range first, then others in document order, ≤ 100, + `rangeCount`; `mainText` first 2 000 units (surrogate-safe) + `mainTextTruncated`; `dirty` from `controller.isDirty()`; `path` = `controller.path`.
+- [ ] `edit_document`: if `view.composing`, wait for `compositionend` up to min(1 s, deadline). Then one synchronous block: `closing` → `closing`; `controller.isBusy()` → `busy`; `documentId`/`revision` vs `bridge.docInfo()` → `wrong_document`/`stale_revision`; `resolveEdits` on normalized input; **then** `now() > deadlineMs` → `busy` (deadline checked after resolution, immediately before dispatch); `bridge.applyChanges(..., "input.mcp")`.
+- [ ] `open_file`: `controller.openForAgent(path, deadlineMs)` → result / `closing` / `busy` / `dirty` / `open_failed`; return `docInfo()` + `length` + `alreadyOpen`.
+- [ ] Agent marks: install `agentMarks` in `createEditorState`; controller dispatches `clearAgentMarks` after a successful `writeTo` and when `isDirty()` turns false; `controller.title()` appends ` — edited by agent` while `hasAgentMarks`; CSS `.cm-agent-edit` (background tint, both themes) and the `⌫` widget.
 
 Tests (Vitest, fake host as in `controller.test.ts`):
 - [ ] `resolveEdits`: unique match; 0 matches; 2 disjoint matches; `"aa"` in `"aaa"` → `ambiguous_match` (count 2); overlap vs touching; equal insertion points keep order; range beyond length; offset inside a surrogate pair; `\r\n` in `oldText`/`newText` normalized; emoji before the edit point.
-- [ ] `readWindow`: default 16 000; `maxLength` 32 000 honoured (32 001 rejected earlier by validation); `hasMore`; window end never splits a surrogate pair; `from > length` → `out_of_range`.
+- [ ] `readWindow`: default 16 000; `maxLength` 32 000 honoured (32 001 and 1 rejected earlier by validation); `hasMore`; window end never splits a surrogate pair; `"a😀b"` with `from: 1, maxLength: 2` → text `"😀"`, `to: 3`; `from: 0, maxLength: 2` → `"a"`, `to: 1` (progress); `from > length` → `out_of_range`.
+- [ ] Paging: page 1 at rev 5, typing → rev 6, page 2 with `revision: 5` → `stale_revision`.
+- [ ] Selection: 150 cursors with main = 149 → `ranges[0]` is that range, `ranges.length == 100`, `rangeCount == 150`.
 - [ ] Every rejection leaves `doc` and `revision` unchanged.
-- [ ] Deadline: request with `deadlineMs` in the past → `busy`, no mutation (fake clock); IME wait that crosses the deadline → `busy`.
+- [ ] Deadline: request with `deadlineMs` in the past → `busy`, no mutation (fake clock); IME wait that crosses the deadline → `busy`; **slow resolution** (fake clock advanced inside `resolveEdits`) past the deadline → `busy`, no mutation; **slow read** (deferred `readFile` resolved after the deadline) → `busy`, old document kept.
 - [ ] `handleRequest` with a throwing bridge → `internal` reply, still exactly one `mcp_reply`.
 - [ ] One undo step: typing, agent edit, typing → ⌘Z thrice restores each step; agent edit never merged with adjacent typing.
 - [ ] Dirty after edit on a clean document; undo back → clean.
 - [ ] CRLF + BOM file: agent edit, save → file keeps CRLF + BOM, edit at the right line.
 - [ ] Stale after typing and after Reload (same id); `wrong_document` after New and Open.
-- [ ] `busy` while `controller.save()` awaits a slow `writeFile`; `closing` after `closeAndQuit`.
-- [ ] `openForAgent`: clean → opened (no `askSaveChanges` call); same path (even dirty) → already_open, nothing reloaded; dirty other path → dirty, `askSaveChanges` never called; read error → failed, `showError` never called, old doc kept; queue busy → busy.
+- [ ] `busy` while `controller.save()` awaits a slow `writeFile`; `closing` after `closeAndQuit` for all three ops (never `busy`).
+- [ ] `openForAgent`: clean → opened (no `askSaveChanges` call); same path (even dirty) → already_open, nothing reloaded; dirty other path → dirty, `askSaveChanges` never called; read error → failed, `showError` never called, old doc kept; queue busy → busy; **typing during a deferred read** → `dirty`, typed text kept, no `askSaveChanges`, no load; text changed then undone to clean during the read → `busy`, no load; quit approved during the read → `closing`.
+- [ ] Agent marks: edit → mark over inserted text, title has the marker; typing before it maps the mark; ⌘Z of the agent edit → mark gone, title marker gone; pure deletion → `⌫` widget, removed by undo; save → all marks cleared; undo to clean → cleared; next/previous select marks in order and wrap; no marks → field is empty and no title change.
+
+### Task 6a: Canonical document paths (only if #6 didn't deliver them)
+
+**Files:** `src-tauri/src/files.rs`, `src/controller.ts`, `src/main.ts`.
+
+- [ ] `write_file` returns `realpath` of the written path (`String`); the controller sets `path` from it after a successful write. Open dialog results go through a `canonicalize` command before `openPath`.
+- Tests: Rust — writing through `notes.md → real.md` returns `.../real.md`; Save As to a new file returns the canonical path (parent symlinks resolved, e.g. `/tmp` → `/private/tmp`). TS — after Save As the controller's `path` is the returned canonical path; `openForAgent` on the symlink path afterwards → `already_open`.
 
 ### Task 7: `open_file` policy and grants
 
@@ -338,8 +394,9 @@ Tests (Vitest, fake host as in `controller.test.ts`):
 ```rust
 pub fn check_path(raw: &str) -> Result<PathBuf /* canonical */, ToolError>;
     // !absolute → invalid_arguments; canonicalize err → open_failed; ext(canonical) ∉ {md,markdown,mdown,txt} (case-insensitive) → not_allowed
-pub async fn admit_open(conn: &ConnState, args: OpenFileArgs, consent: &dyn Consent, grants: &Grants) -> Result<Admitted, ToolError>;
-    // check_path → grants.check → else consent.approve_open(canonical) → grants.add(.., Source::Mcp) → Admitted::Open(canonical)
+pub async fn admit_open(conn: &ConnState, args: OpenFileArgs, queue: &ConsentQueue, grants: &Grants, token: CancellationToken) -> Result<Admitted, ToolError>;
+    // check_path → grants.check → else queue.ask(path sheet, token, on_yes = grants.add(.., Source::Mcp)) → Admitted::Open(canonical)
+    // Withdrawn → user_cancelled; No → user_cancelled
 ```
 
 - [ ] Runs in `Handler::admit` (outside the FIFO); the FIFO job calls `Frontend::request(Op::OpenFile, {path: canonical})`.
@@ -347,7 +404,7 @@ pub async fn admit_open(conn: &ConnState, args: OpenFileArgs, consent: &dyn Cons
 Tests:
 - [ ] Relative → `invalid_arguments`; missing → `open_failed`, no prompt; `.sh` → `not_allowed`; `.MD` ok.
 - [ ] `x.md → secret` (symlink to a non-md file) → `not_allowed`, no prompt, no grant. `link.md → real.md` → prompt and grant show/use `real.md`'s canonical path.
-- [ ] Ungranted + Cancel → `user_cancelled`, no grant, frontend not called; + Open → grant recorded with `Source::Mcp`, job carries the canonical path.
+- [ ] Ungranted + Cancel → `user_cancelled`, no grant, frontend not called; + Open → grant recorded with `Source::Mcp`, job carries the canonical path; token cancelled while the sheet is shown → sheet withdrawn, no grant, frontend not called.
 - [ ] Already granted (canonical) → no prompt.
 
 ### Task 8: Wire into the app
@@ -357,22 +414,25 @@ Tests:
 - [ ] `lib.rs` `setup`: `prepare_dir` + `bind` (sync), manage `Arc<Frontend>`, `Approvals`, `SheetConsent`; `spawn` the endpoint on `tauri::async_runtime` with a `Handler` (`admit`: `ensure_approved` → per-tool admission (`open.rs` for `open_file`); `run`: `Frontend::request`). Register `mcp_reply`, `mcp_ready`.
 - [ ] `main.ts` boot: `await installMcp(...)` then `invoke("mcp_ready")`, before `reveal()`; if `installMcp` throws, log and don't call `mcp_ready` (MCP stays `busy`; the editor still works).
 - [ ] Capabilities: app commands need no new permission; confirm `mcp_reply`/`mcp_ready` work under `capabilities/default.json`.
-- [ ] Manual smoke: `claude mcp add shrike -- <bundle binary> --mcp`; get → edit → ⌘Z.
+- [ ] `menu.rs`: Edit → "Next Agent Change" (`CmdOrCtrl+Alt+]`) and "Previous Agent Change" (`CmdOrCtrl+Alt+[`) emitting `menu` ids `next_agent_change` / `prev_agent_change`; `main.ts` maps them to `nextAgentChange`/`previousAgentChange`.
+- [ ] Manual smoke: `claude mcp add shrike -- <bundle binary> --mcp`; get → edit (marked, title marker) → ⌘Z.
 
 ### Task 9: README, staged guarantees, manual matrix
 
 **Files:** `README.md`.
 
 - [ ] Confirm the bundled binary name (`ls Shrike.app/Contents/MacOS`) and replace `<binary>` in the spec's setup lines (spec edit, same PR).
-- [ ] "MCP" section: setup for Claude Code, Cursor (incl. project-server approval), Claude Desktop; the approval sheet (Deny is default; approved clients can also open files already opened this session); no save tool; app must be running; paging behaviour.
-- [ ] Known limitations: until #7 and #11 land, agent edits — like typed text — are lost on Dock/AppleScript quit and on crash. Remove each line when its issue lands with an "agent edit" check (gate from the spec's "Guarantees by stage").
+- [ ] "MCP" section: setup for Claude Code, Cursor (incl. project-server approval), Claude Desktop; the approval sheet (Deny is default; after a Deny the client is re-asked once the backoff in the error message has passed, or immediately after restarting the MCP server in the client; approved clients can also open files already opened this session); agent-edit marks, title marker and ⌥⌘]/⌥⌘[; marks aren't restored by crash recovery; no save tool; app must be running; paging behaviour.
+- [ ] Known limitations / staged gate, per issue:
+  - #7 / #11 already merged → run its agent-edit case now (edit via `edit_document`, then Dock → Quit with unsaved changes / `kill -9` and relaunch → recovery offers the agent's text) and leave that line out of the README if it passes.
+  - Not merged → README keeps "agent edits, like typed text, are lost on Dock/AppleScript quit" / "…on crash"; the PR description asks for the agent-edit case to be added to that issue's acceptance, and that issue's PR drops the line.
 - [ ] Manual matrix (record versions actually tested; read the negotiated version from each client's MCP log):
 
-  | Client | Version | Negotiated | App not running | Deny + backoff | Return/Escape elsewhere don't approve | Get + edit + ⌘Z | Stale after typing | open_file dirty → `dirty` | symlinked .md → `not_allowed` |
-  |---|---|---|---|---|---|---|---|---|---|
-  | Claude Code | | 2025-11-25 | | | | | | | |
-  | Cursor | | 2025-11-25 | | | | | | | |
-  | Claude Desktop | | | | | | | | | |
+  | Client | Version | Negotiated | App not running | Deny, re-prompt after backoff | Return/Escape elsewhere don't approve | Get + edit + ⌘Z | Off-screen edit: title marker, ⌥⌘] finds it, ⌘S clears | Stale after typing | open_file dirty → `dirty` | symlinked .md → `not_allowed` | Cancel during path sheet → sheet gone, no grant |
+  |---|---|---|---|---|---|---|---|---|---|---|---|
+  | Claude Code | | 2025-11-25 | | | | | | | | | |
+  | Cursor | | 2025-11-25 | | | | | | | | | |
+  | Claude Desktop | | | | | | | | | | | |
 
 - [ ] If a client negotiates something other than `2025-11-25` (e.g. Claude Desktop's discover path behaves differently from Claude Code's), stop and update the spec first.
 
