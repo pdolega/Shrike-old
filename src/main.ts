@@ -92,7 +92,7 @@ async function boot() {
       },
       // Both O(1) timers: neither reads the state nor calls Rust on the keystroke path.
       () => (scheduleTitle(), autosave.changed()),
-      store,
+      { discard: (id, highWater) => store.discard(id, highWater), flush: () => autosave.flush() },
     );
     const autosave = new Autosave(store, controller);
     // First in the action queue, so a Finder open or quit waits for the answer; it prompts once

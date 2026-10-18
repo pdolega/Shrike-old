@@ -13,6 +13,12 @@
 //!
 //! Any snapshot on disk at launch is from a run that didn't exit cleanly (a clean exit discards the
 //! open document's). [`take_recovery`] offers the newest one; see its doc for the others.
+//!
+//! Ownership: a page owns at most one id, the last it committed; committing another id discards
+//! the previous one, so a page leaves at most one snapshot behind. When the page reloads (wry
+//! reloads it after a content-process crash) its id is orphaned: the new page is offered it like
+//! a crash snapshot, and a clean quit keeps it for the next launch unless it was recovered and
+//! then saved or discarded.
 
 use std::collections::HashMap;
 use std::fs;
@@ -91,8 +97,13 @@ struct Entry {
     high_water: Option<u64>,
     /// Generation of the file on disk (None: no file).
     on_disk: Option<u64>,
-    /// Committed by this run: never offered for recovery by it.
+    /// Committed by this run: offered by it only once orphaned.
     live: bool,
+    /// The current page's document: the last id it committed (at most one entry).
+    owned: bool,
+    /// Owned by a page that went away (webview content process crashed and reloaded): offered to
+    /// the next page, and kept by a clean quit.
+    orphaned: bool,
 }
 
 /// A snapshot written to its temp file, not yet renamed into place.
@@ -201,18 +212,24 @@ impl Store {
         p.tmp.persist(&file).map_err(|e| format!("Could not write recovery snapshot: {}", e.error))?;
         e.on_disk = Some(p.generation);
         e.live = true;
+        e.orphaned = false;
+        let previous = map.iter().find(|(id, e)| e.owned && **id != p.id).map(|(id, _)| id.clone());
+        map.get_mut(&p.id).expect("entry just used").owned = true;
+        if let Some(prev) = previous {
+            // The page moved on to another document: the previous one is done for good.
+            let prev_file = self.file(&prev)?;
+            let e = map.get_mut(&prev).expect("found above");
+            e.owned = false;
+            Self::release(e, &prev_file, u64::MAX)?;
+        }
         Ok(Committed::Written)
     }
 
-    /// Everything of `id` up to `high_water` is saved or dropped: raise the high-water, and delete
-    /// the snapshot if its generation is at or below it.
-    pub fn discard(&self, id: &str, high_water: u64) -> Result<(), String> {
-        let file = self.file(id)?;
-        let mut map = self.entries();
-        let e = Self::entry(&mut map, id, &file);
+    /// Raise `e`'s high-water to `high_water` and delete its file if at or below it.
+    fn release(e: &mut Entry, file: &Path, high_water: u64) -> Result<(), String> {
         e.high_water = Some(e.high_water.map_or(high_water, |m| m.max(high_water)));
         if e.on_disk.is_some_and(|g| g <= high_water) {
-            match fs::remove_file(&file) {
+            match fs::remove_file(file) {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => return Err(format!("Could not delete recovery snapshot: {err}")),
@@ -222,15 +239,23 @@ impl Store {
         Ok(())
     }
 
-    /// Quitting was approved: delete every snapshot this run committed — the open document's was
-    /// discarded already; any other id (e.g. one planted by a compromised webview) must not survive
-    /// a clean exit to be offered next launch — and drop all later commits. Under the lock, so a
-    /// commit can't land in between.
+    /// Everything of `id` up to `high_water` is saved or dropped: raise the high-water, and delete
+    /// the snapshot if its generation is at or below it.
+    pub fn discard(&self, id: &str, high_water: u64) -> Result<(), String> {
+        let file = self.file(id)?;
+        let mut map = self.entries();
+        Self::release(Self::entry(&mut map, id, &file), &file, high_water)
+    }
+
+    /// Quitting was approved: delete the current page's snapshot (its document was saved or
+    /// discarded, and the frontend deleted it already; this catches an id the page planted) and drop
+    /// all later commits. Under the lock, so a commit can't land in between. Orphaned snapshots
+    /// (an earlier page's, not recovered) are kept for the next launch.
     pub fn close(&self) {
         let mut map = self.entries();
         self.closed.store(true, Ordering::SeqCst);
         for (id, e) in map.iter_mut() {
-            if e.live && e.on_disk.is_some() {
+            if e.owned && e.on_disk.is_some() {
                 if let Ok(file) = self.file(id) {
                     if fs::remove_file(file).is_ok() {
                         e.on_disk = None;
@@ -240,12 +265,23 @@ impl Store {
         }
     }
 
-    /// True the first time only: recovery is offered once per run.
+    /// A page is (re)loading: the previous page's id is orphaned, and the new page may be offered
+    /// recovery again.
+    pub fn page_loaded(&self) {
+        let mut map = self.entries();
+        for e in map.values_mut().filter(|e| e.owned) {
+            e.owned = false;
+            e.orphaned = true;
+        }
+        self.offered.store(false, Ordering::SeqCst);
+    }
+
+    /// True the first time only: recovery is offered once per page.
     fn claim_offer(&self) -> bool {
         !self.offered.swap(true, Ordering::SeqCst)
     }
 
-    /// The newest readable snapshot of the current format not committed by this run.
+    /// The newest readable snapshot of the current format not committed by this run (or orphaned).
     pub fn newest(&self) -> Option<Snapshot> {
         let dir = self.dir.as_deref()?;
         let mut best: Option<Snapshot> = None;
@@ -254,7 +290,7 @@ impl Store {
             let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".json")).filter(|id| recovery_file(dir, id).is_ok()) else {
                 continue;
             };
-            if self.entries().get(id).is_some_and(|e| e.live) {
+            if self.entries().get(id).is_some_and(|e| e.live && !e.orphaned) {
                 continue;
             }
             let Ok(bytes) = fs::read(entry.path()) else { continue };
@@ -342,7 +378,8 @@ pub async fn recovery_discard<R: Runtime>(app: AppHandle<R>, id: String, high_wa
         .map_err(|e| format!("Could not delete recovery snapshot: {e}"))?
 }
 
-/// Once per run, at launch: if a snapshot from a run that didn't exit cleanly is on disk, ask
+/// Once per page load, at its launch: if a snapshot from a run that didn't exit cleanly (or from a
+/// page that crashed in this run) is on disk, ask
 /// (sheet on `window`) whether to recover it. Single-document app: only the newest is offered;
 /// any others stay on disk and are offered, newest first, by later launches (never deleted unasked).
 #[tauri::command]
@@ -591,6 +628,7 @@ mod tests {
         let b = "bbbbbbbb-0000-0000-0000-000000000000";
         s.commit(snap(a, 1, "older")).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
+        let s = relaunch(&s); // a later run (one page owns one id)
         s.commit(snap(b, 1, "newer")).unwrap();
         let dir = s.dir().unwrap().to_path_buf();
         fs::write(dir.join("cccccccc-0000-0000-0000-000000000000.json"), b"{not json").unwrap();
@@ -688,7 +726,7 @@ mod tests {
     }
 
     #[test]
-    fn close_deletes_every_snapshot_of_this_run_and_drops_later_commits() {
+    fn close_deletes_the_pages_snapshot_and_drops_later_commits() {
         let (_d, s) = store();
         let earlier = "eeeeeeee-0000-0000-0000-000000000000";
         s.commit(snap(earlier, 1, "from an earlier run")).unwrap();
@@ -702,6 +740,55 @@ mod tests {
         assert_eq!(on_disk(&s, earlier).unwrap().text, "from an earlier run", "not this run's: kept");
         assert_eq!(s.commit(snap(ID, 3, "late")).unwrap(), Committed::Stale);
         assert_eq!(files(&s), [format!("{earlier}.json")]);
+    }
+
+    #[test]
+    fn a_page_owns_one_id_committing_another_discards_the_previous() {
+        let (_d, s) = store();
+        let planted = "11111111-2222-3333-4444-555555555555";
+        s.commit(snap(ID, 3, "open document")).unwrap();
+        assert_eq!(s.commit(snap(planted, 1, "planted")).unwrap(), Committed::Written);
+        assert!(on_disk(&s, ID).is_none(), "previous id discarded");
+        assert_eq!(s.commit(snap(ID, 4, "late")).unwrap(), Committed::Stale, "for good");
+        assert_eq!(files(&s), [format!("{planted}.json")]);
+        // Same id again (Reload keeps it): nothing discarded.
+        s.commit(snap(planted, 2, "planted 2")).unwrap();
+        assert_eq!(on_disk(&s, planted).unwrap().text, "planted 2");
+    }
+
+    #[test]
+    fn page_reload_orphans_its_snapshot_offers_it_and_a_clean_quit_keeps_it() {
+        let (_d, s) = store();
+        s.commit(snap(ID, 5, "before the content process crashed")).unwrap();
+        assert!(s.claim_offer());
+        assert!(s.newest().is_none());
+        s.page_loaded(); // wry reloads the page
+        assert!(s.claim_offer(), "the new page is offered recovery");
+        let offered = s.newest().unwrap();
+        assert_eq!((offered.id.as_str(), offered.generation), (ID, 5));
+        // Recover → restored with its id; the snapshot stays until saved or discarded.
+        let got = resolve(&s, &Grants::default(), offered, Choice::Recover).unwrap().unwrap();
+        assert_eq!(got.text, "before the content process crashed");
+        assert!(on_disk(&s, ID).is_some());
+        // The new page edits it: it owns the id again, and its commit continues past it.
+        assert_eq!(s.commit(snap(ID, 6, "edited after recovery")).unwrap(), Committed::Written);
+        assert!(s.newest().is_none(), "the page's own snapshot again: never offered to it");
+        s.close();
+        assert!(on_disk(&s, ID).is_none(), "owned again: a clean quit deletes it");
+    }
+
+    #[test]
+    fn orphan_not_recovered_survives_close_while_the_new_pages_own_snapshot_goes() {
+        let (_d, s) = store();
+        let fresh = "11111111-2222-3333-4444-555555555555";
+        s.commit(snap(ID, 5, "crashed page")).unwrap();
+        s.page_loaded();
+        assert!(s.claim_offer()); // offered, user chose Keep (or Escape)
+        s.commit(snap(fresh, 1, "new page's document")).unwrap();
+        assert!(on_disk(&s, ID).is_some(), "an orphan isn't owned by the new page: not discarded");
+        s.close();
+        assert!(on_disk(&s, fresh).is_none());
+        assert_eq!(relaunch(&s).newest().unwrap().text, "crashed page");
     }
 
     #[test]

@@ -116,7 +116,8 @@ function launch(disk: Disk, opts: Opts = {}) {
     dispatch: (spec: TransactionSpec) => dispatch(spec),
     setEditable: () => {},
   };
-  const c = new DocumentController(host, editor, () => autosave.changed(), store);
+  const recovery = { discard: (id: string, hw: number) => store.discard(id, hw), flush: () => autosave.flush() };
+  const c = new DocumentController(host, editor, () => autosave.changed(), recovery);
   const autosave = new Autosave(store, c);
   /** What an EditorView does: apply, then run the state's real update listeners (editor.ts),
    *  which call the controller's onDocChanged. */
@@ -279,7 +280,7 @@ describe("save", () => {
     expect(next.text()).toBe("Axy");
   });
 
-  test("edits during the save, snapshotted only after it: still kept", async () => {
+  test("edits during the save, not yet snapshotted: committed before the save resolves", async () => {
     const disk = new Disk();
     disk.files["/a.md"] = "A";
     let run!: ReturnType<typeof launch>;
@@ -288,9 +289,8 @@ describe("save", () => {
     run.type("x");
     await run.tick();
     expect(await run.c.save()).toBe(true);
-    expect(disk.snapshots.size).toBe(0);
-    await run.tick();
     expect(onDisk(disk)).toEqual(["Axy"]);
+    expect([...disk.snapshots.values()][0].baseline).toBe(disk.stamp("/a.md"));
   });
 
   test("a failed save keeps the snapshot", async () => {
@@ -691,8 +691,7 @@ describe("round 1 regressions", () => {
     const loaded = disk.stamp("/a.md");
     run.type("x");
     expect(await run.c.save()).toBe(true);
-    expect([...disk.snapshots.values()][0].baseline).toBe(loaded); // taken mid-write
-    await run.tick();
+    // The one taken mid-write had the loaded baseline; it was replaced before the save resolved.
     expect([...disk.snapshots.values()][0].baseline).toBe(disk.stamp("/a.md"));
     expect(disk.stamp("/a.md")).not.toBe(loaded);
   });
@@ -732,5 +731,81 @@ describe("round 1 regressions", () => {
       await vi.advanceTimersByTimeAsync(5 * SNAPSHOT_INTERVAL_MS);
       expect(commit.mock.calls.length).toBe(n);
     } finally { error.mockRestore(); }
+  });
+});
+
+describe("round 2 regressions: crash right after the save resolves", () => {
+  test("Save As must not recover into the old file if killed before the next timer", async () => {
+    const disk = new Disk();
+    disk.files["/a.md"] = "A";
+    let run!: ReturnType<typeof launch>;
+    run = launch(disk, { duringWrite: async () => {
+      run.type("y");
+      await vi.advanceTimersByTimeAsync(SNAPSHOT_INTERVAL_MS);
+      await run.autosave.idle();
+    } });
+    await run.c.openPath("/a.md");
+    run.type("x");
+    await run.tick();
+    expect(await run.c.saveAs()).toBe(true);
+    expect(run.c.path).toBe("/new.md");
+    expect(disk.files["/new.md"]).toBe("Ax");
+    // Terminate immediately after Save As resolves, without advancing the timer.
+    const next = launch(disk);
+    expect(await next.c.recover()).toBe(true);
+    expect(await next.c.save()).toBe(true);
+    expect(disk.files["/a.md"]).toBe("A");
+    expect(disk.files["/new.md"]).toBe("Axy");
+  });
+
+  test("Save must leave the retained snapshot with the new baseline before its timer", async () => {
+    const disk = new Disk();
+    disk.files["/a.md"] = "A";
+    let run!: ReturnType<typeof launch>;
+    run = launch(disk, { duringWrite: async () => {
+      run.type("y");
+      await vi.advanceTimersByTimeAsync(SNAPSHOT_INTERVAL_MS);
+      await run.autosave.idle();
+    } });
+    await run.c.openPath("/a.md");
+    run.type("x");
+    expect(await run.c.save()).toBe(true);
+    const next = launch(disk);
+    expect(await next.c.recover()).toBe(true);
+    expect(await next.c.save()).toBe(true);
+    expect(next.host.askExternalChange).not.toHaveBeenCalled();
+  });
+
+  test("clean after Save must offer nothing if killed before the next timer", async () => {
+    const disk = new Disk();
+    disk.files["/a.md"] = "A";
+    let run!: ReturnType<typeof launch>;
+    run = launch(disk, { duringWrite: async () => {
+      run.type("y");
+      await vi.advanceTimersByTimeAsync(SNAPSHOT_INTERVAL_MS);
+      await run.autosave.idle();
+      run.dispatch({ changes: { from: 2, to: 3 } });
+    } });
+    await run.c.openPath("/a.md");
+    run.type("x");
+    expect(await run.c.save()).toBe(true);
+    expect(run.c.isDirty()).toBe(false);
+    expect(disk.files["/a.md"]).toBe("Ax");
+    expect(await launch(disk).c.recover()).toBe(false);
+  });
+});
+
+describe("failed quit (round 2)", () => {
+  test("exit() rejects after Don't Save: the still-dirty document is snapshotted again", async () => {
+    const disk = new Disk();
+    const run = launch(disk, { choice: "discard" });
+    run.type("x");
+    await run.tick();
+    await expect(run.c.closeAndQuit(async () => { throw "quit_app failed"; })).rejects.toBe("quit_app failed");
+    expect(disk.snapshots.size).toBe(0); // deleted before exit() was tried
+    expect(run.c.isDirty()).toBe(true);
+    await run.tick(); // no further typing
+    expect(onDisk(disk)).toEqual(["x"]);
+    expect(await launch(disk).c.recover()).toBe(true);
   });
 });

@@ -6,6 +6,7 @@ import type { Host } from "./controller";
 
 const probe = vi.hoisted(() => ({
   invoke: vi.fn(),
+  editorDispatch: vi.fn(),
   host: undefined as Host | undefined,
   listeners: {} as Record<string, (e: { payload: unknown }) => void>,
   /** Boot order of listen() and invoke() calls. */
@@ -31,13 +32,14 @@ vi.mock("@tauri-apps/api/window", () => ({
   }),
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ message: vi.fn(async () => {}) }));
-vi.mock("@codemirror/view", () => ({ EditorView: class { focus() {} } }));
+vi.mock("@codemirror/view", () => ({ EditorView: class { focus() {} dispatch = probe.editorDispatch; } }));
 vi.mock("./editor", () => ({ setEditableEffect: { of: vi.fn() }, toggleModeEffect: vi.fn() }));
 vi.mock("./controller", () => ({
   DocumentController: class {
     closeAndQuit = probe.closeAndQuit;
     recover = probe.recover;
     persisted = () => ({ id: "d", revision: 0, generation: 0 });
+    isDirty = () => false;
     constructor(host: Host, ...args: unknown[]) { probe.host = host; probe.args = args; }
   },
 }));
@@ -124,4 +126,20 @@ test("the controller gets the Rust recovery store, and doc changes schedule a sn
   } finally {
     vi.useRealTimers();
   }
+});
+
+test("production editor adapter forwards dispatched transactions to the view", () => {
+  const editor = probe.args[0] as { dispatch(spec: unknown): void };
+  const spec = { effects: [] };
+  editor.dispatch(spec);
+  expect(probe.editorDispatch).toHaveBeenCalledExactlyOnceWith(spec);
+});
+
+test("the controller's recovery hook discards through Rust and flushes the scheduler", async () => {
+  const [, , recovery] = probe.args as [unknown, unknown, { discard: Function; flush: () => Promise<void> }];
+  probe.invoke.mockClear();
+  await recovery.discard("id", 4);
+  expect(probe.invoke).toHaveBeenLastCalledWith("recovery_discard", { id: "id", highWater: 4 });
+  await expect(recovery.flush()).resolves.toBeUndefined(); // fake controller: clean → discard
+  expect(probe.invoke).toHaveBeenLastCalledWith("recovery_discard", { id: "d", highWater: 0 });
 });
