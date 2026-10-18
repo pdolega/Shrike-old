@@ -16,6 +16,8 @@ tauri-plugin-dialog = "2"
 tempfile = "3"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
+# Same version as tauri-plugin-dialog; used directly for the external-change prompt (prompt.rs).
+rfd = { version = "0.16", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

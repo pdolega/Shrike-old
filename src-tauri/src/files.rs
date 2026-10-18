@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime, Window};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 
@@ -28,7 +28,7 @@ pub struct Loaded {
 }
 
 /// Why a checked save didn't write: the file at the target no longer matches the baseline.
-#[derive(Serialize, Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
 pub enum Conflict {
     Changed,
@@ -62,15 +62,24 @@ fn conflict(target: &Path, expected: &str) -> std::io::Result<Option<Conflict>> 
 /// Residual: a change between that last check and the rename is overwritten (closing it needs
 /// locking; out of scope). Returns the written file's identity and baseline.
 fn write_at(target: &Path, contents: &str, expected: Option<&str>) -> Result<Result<(FileId, String), Conflict>, String> {
-    write_at_racing(target, contents, expected, || {})
+    write_at_racing(target, contents, expected, |_| {})
 }
 
-/// [`write_at`], with `racer` run once the temp file is ready (tests: a change landing mid-save).
+/// Points in a save where a test makes another process's change land.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Race {
+    /// The temp file is ready; the final check and the rename are next.
+    BeforeRename,
+    /// Right after the rename, before anything else looks at the target.
+    AfterRename,
+}
+
+/// [`write_at`], calling `racer` at each [`Race`] point (tests only; `write_at` passes a no-op).
 fn write_at_racing(
     target: &Path,
     contents: &str,
     expected: Option<&str>,
-    racer: impl FnOnce(),
+    mut racer: impl FnMut(Race),
 ) -> Result<Result<(FileId, String), Conflict>, String> {
     let fail = |e: std::io::Error| format!("Could not save {}: {e}", target.display());
     let check = || match expected {
@@ -102,11 +111,13 @@ fn write_at_racing(
     // The temp file's own state, before the rename (which keeps dev/ino/mtime/size): stat after it
     // could absorb an in-place write landing right after our rename into the next save's baseline.
     let meta = tmp.as_file().metadata().map_err(fail)?;
-    racer();
+    racer(Race::BeforeRename);
     if let Some(c) = check()? {
         return Ok(Err(c)); // the temp file is removed on drop
     }
-    tmp.persist(target).map_err(|e| fail(e.error))?;
+    let renamed = tmp.persist(target);
+    racer(Race::AfterRename);
+    renamed.map_err(|e| fail(e.error))?;
     Ok(Ok(((meta.dev(), meta.ino()), baseline(&meta))))
 }
 
@@ -617,10 +628,33 @@ mod tests {
         let (_d, dir) = dir();
         let p = dir.join("a.md");
         let (_g, b) = loaded(&p, "old");
-        let racer = || fs::write(&p, "external").unwrap();
+        let racer = |at| {
+            if at == Race::BeforeRename {
+                fs::write(&p, "external").unwrap();
+            }
+        };
         assert_eq!(write_at_racing(&p, "mine", Some(&b), racer).unwrap(), Err(Conflict::Changed));
         assert_eq!(fs::read_to_string(&p).unwrap(), "external");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "temp file removed");
+    }
+
+    #[test]
+    fn write_landing_right_after_our_rename_is_not_absorbed_into_the_baseline() {
+        let (_d, dir) = dir();
+        let p = dir.join("a.md");
+        let (g, b) = loaded(&p, "old");
+        let racer = |at| {
+            if at == Race::AfterRename {
+                assert_eq!(fs::read_to_string(&p).unwrap(), "new");
+                let f = OpenOptions::new().write(true).open(&p).unwrap();
+                (&f).write_all(b"NEW").unwrap();
+                f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+            }
+        };
+        let (_, b2) = write_at_racing(&p, "new", Some(&b), racer).unwrap().unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "NEW");
+        assert_eq!(save_granted(&g, &p, "mine", Some(&b2)).unwrap(), Written::Changed);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "NEW");
     }
 
     // --- The real commands, over Tauri's mock IPC, with the app's own handler table. ---

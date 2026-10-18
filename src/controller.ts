@@ -245,7 +245,10 @@ export class DocumentController {
       return;
     }
     // Typed while the file was loading: those edits weren't part of what the user chose to drop.
-    if (this.editor.getState().doc !== before) return;
+    if (this.editor.getState().doc !== before) {
+      await this.host.showError("File not reloaded", "You edited the document while it was reloading, so your changes were kept.");
+      return;
+    }
     const { id } = getIdentity(this.editor.getState());
     const highWater = this.revisionHighWater();
     const { text, format } = decode(loaded.text);

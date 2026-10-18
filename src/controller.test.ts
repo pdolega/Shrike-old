@@ -465,6 +465,27 @@ describe("external changes (#10)", () => {
     expect(c.path).toBe("/a.md");
     expect(ctx.errors.at(-1)).toContain("Could not read /a.md");
     expect(recovery.discarded).not.toHaveBeenCalled();
+    // Recreated elsewhere: the next save still checks against the original baseline, prompts again,
+    // and Cancel leaves both versions intact.
+    ctx.external("/a.md", "restored by another program");
+    vi.mocked(ctx.host.askExternalChange).mockResolvedValueOnce("cancel");
+    expect(await c.save()).toBe(false);
+    expect(ctx.host.writeFile).toHaveBeenLastCalledWith("/a.md", "Ax", "/a.md#0");
+    expect(ctx.host.askExternalChange).toHaveBeenCalledTimes(2);
+    expect(ctx.files["/a.md"]).toBe("restored by another program");
+    expect(ctx.text()).toBe("Ax");
+    expect(c.isDirty()).toBe(true);
+  });
+
+  test("a failing prompt fails closed: nothing written, buffer dirty", async () => {
+    const { c, host, files, external } = await opened();
+    vi.mocked(host.askExternalChange).mockRejectedValueOnce("dialog failed");
+    external("/a.md", "theirs");
+    await expect(c.save()).rejects.toBe("dialog failed");
+    expect(files["/a.md"]).toBe("theirs");
+    expect(host.writeFile).toHaveBeenCalledOnce();
+    expect(c.isDirty()).toBe(true);
+    expect(c.isBusy()).toBe(false);
   });
 
   test("Reload: typing during the read is not dropped", async () => {
@@ -476,6 +497,7 @@ describe("external changes (#10)", () => {
     expect(await ctx.c.save()).toBe(false);
     expect(ctx.text()).toBe("Axlate");
     expect(ctx.c.isDirty()).toBe(true);
+    expect(ctx.host.showError).toHaveBeenCalledExactlyOnceWith("File not reloaded", expect.stringContaining("changes were kept"));
   });
 
   test("undo after Reload doesn't bring back the pre-reload text", async () => {

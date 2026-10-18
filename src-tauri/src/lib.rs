@@ -1,6 +1,7 @@
 mod files;
 mod grants;
 mod menu;
+mod prompt;
 mod terminate;
 
 use std::sync::Mutex;
@@ -76,6 +77,7 @@ commands![
     files::write_file,
     files::pick_open_path,
     files::pick_save_path,
+    prompt::ask_external_change,
     take_initial_file,
     quit_app,
     quit_cancelled,
@@ -225,7 +227,7 @@ mod tests {
                 .manage(TerminateGuard::default())
         };
         // Missing arguments fail in argument parsing, after routing and before any I/O or panel.
-        for cmd in ["read_file", "write_file", "pick_save_path"] {
+        for cmd in ["read_file", "write_file", "pick_save_path", "ask_external_change"] {
             let err = ipc_test::invoke(app(), cmd, serde_json::json!({})).unwrap_err().to_string();
             assert!(err.contains("missing required key"), "{cmd}: {err}");
         }

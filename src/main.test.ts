@@ -61,18 +61,15 @@ test("production Host propagates write_file failure", async () => {
   await expect(probe.host!.writeFile("/d/notes.md", "new", null)).rejects.toBe("Could not save /d/notes.md: disk full");
 });
 
-test("external-change prompt: Cancel is the default (first) button; labels map to choices", async () => {
-  const message = vi.mocked((await import("@tauri-apps/plugin-dialog")).message) as unknown as ReturnType<typeof vi.fn>;
-  for (const [label, choice] of [["Overwrite", "overwrite"], ["Reload", "reload"], ["Cancel", "cancel"], [undefined, "cancel"]]) {
-    message.mockResolvedValueOnce(label);
+test("external-change prompt goes to ask_external_change; anything but overwrite/reload is cancel", async () => {
+  const cases: [unknown, string][] = [["overwrite", "overwrite"], ["reload", "reload"], ["cancel", "cancel"], ["Overwrite", "cancel"], [null, "cancel"], [undefined, "cancel"], [{}, "cancel"]];
+  for (const [answer, choice] of cases) {
+    probe.invoke.mockResolvedValueOnce(answer);
     await expect(probe.host!.askExternalChange("a.md", "deleted")).resolves.toBe(choice);
+    expect(probe.invoke).toHaveBeenLastCalledWith("ask_external_change", { name: "a.md", change: "deleted" });
   }
-  const [text, opts] = message.mock.lastCall!;
-  expect(text).toContain("“a.md” was deleted");
-  expect(opts.buttons).toEqual({ yes: "Cancel", no: "Reload", cancel: "Overwrite" });
-  message.mockResolvedValueOnce("Cancel");
-  await probe.host!.askExternalChange("a.md", "changed");
-  expect(message.mock.lastCall![0]).toContain("was changed by another application");
+  probe.invoke.mockRejectedValueOnce("dialog failed");
+  await expect(probe.host!.askExternalChange("a.md", "changed")).rejects.toBe("dialog failed");
 });
 
 test("menu quit runs the guard; cancel replies quit_cancelled, approval invokes quit_app", async () => {

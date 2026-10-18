@@ -20,14 +20,10 @@ function makeHost(setTitle: (t: string) => void): Host {
       });
       return r === "Save" ? "save" : r === "Don't Save" ? "discard" : "cancel";
     },
-    // Cancel first: NSAlert's default (Return) button, and Escape as well (its title is "Cancel").
+    // Shown by Rust (prompt.rs), failing closed: anything but an explicit Overwrite/Reload is Cancel.
     askExternalChange: async (name, change): Promise<ExternalChoice> => {
-      const what = change === "deleted" ? "was deleted or moved" : "was changed by another application";
-      const r = await message(
-        `“${name}” ${what} since you opened or last saved it.\n\nOverwrite replaces it with your version. Reload discards your changes and opens the file as it is now.`,
-        { title: "Shrike", kind: "warning", buttons: { yes: "Cancel", no: "Reload", cancel: "Overwrite" } },
-      );
-      return r === "Overwrite" ? "overwrite" : r === "Reload" ? "reload" : "cancel";
+      const r = await invoke<string>("ask_external_change", { name, change });
+      return r === "overwrite" || r === "reload" ? r : "cancel";
     },
     showError: async (title, msg) => void (await message(msg, { title, kind: "error" })),
     setTitle,
