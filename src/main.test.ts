@@ -136,10 +136,12 @@ test("production editor adapter forwards dispatched transactions to the view", (
 });
 
 test("the controller's recovery hook discards through Rust and flushes the scheduler", async () => {
-  const [, , recovery] = probe.args as [unknown, unknown, { discard: Function; flush: () => Promise<void> }];
+  const [, , recovery] = probe.args as [unknown, unknown, { discard: Function; flush: () => Promise<void>; adopt: Function }];
   probe.invoke.mockClear();
   await recovery.discard("id", 4);
   expect(probe.invoke).toHaveBeenLastCalledWith("recovery_discard", { id: "id", highWater: 4 });
   await expect(recovery.flush()).resolves.toBeUndefined(); // fake controller: clean → discard
-  expect(probe.invoke).toHaveBeenLastCalledWith("recovery_discard", { id: "d", highWater: 0 });
+  await recovery.adopt("id", 7);
+  expect(probe.invoke).toHaveBeenLastCalledWith("recovery_adopt", { id: "id", generation: 7 });
+  expect(probe.invoke).toHaveBeenCalledWith("recovery_discard", { id: "d", highWater: 0 });
 });

@@ -66,6 +66,9 @@ test("recoveryStore forwards to recovery_commit / recovery_discard and passes re
   backend.mockResolvedValueOnce(undefined);
   await store.discard("i", 2);
   expect(backend).toHaveBeenLastCalledWith("recovery_discard", { id: "i", highWater: 2 });
+  backend.mockResolvedValueOnce(undefined);
+  await store.adopt("i", 2);
+  expect(backend).toHaveBeenLastCalledWith("recovery_adopt", { id: "i", generation: 2 });
   backend.mockRejectedValueOnce("io");
   await expect(store.discard("i", 2)).rejects.toBe("io");
 });

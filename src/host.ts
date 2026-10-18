@@ -25,5 +25,6 @@ export function recoveryStore(invoke: Invoke): SnapshotStore {
   return {
     commit: (snapshot) => invoke<Committed>("recovery_commit", { snapshot }),
     discard: (id, highWater) => invoke<void>("recovery_discard", { id, highWater }),
+    adopt: (id, generation) => invoke<void>("recovery_adopt", { id, generation }),
   };
 }

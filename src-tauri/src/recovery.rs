@@ -298,16 +298,22 @@ impl Store {
         e.on_disk = Some(p.generation);
         e.live = true;
         e.orphaned = false;
-        let previous = map.iter().find(|(id, e)| e.owned && **id != p.id).map(|(id, _)| id.clone());
-        map.get_mut(&p.id).expect("entry just used").owned = true;
+        self.own(&mut map, &p.id)?;
+        Ok(Committed::Written)
+    }
+
+    /// `id` (an entry in `map`) becomes the current page's. If the page owned another id, it moved
+    /// on to another document: the previous one is done for good.
+    fn own(&self, map: &mut HashMap<String, Entry>, id: &str) -> Result<(), String> {
+        let previous = map.iter().find(|(k, e)| e.owned && *k != id).map(|(k, _)| k.clone());
+        map.get_mut(id).expect("entry exists").owned = true;
         if let Some(prev) = previous {
-            // The page moved on to another document: the previous one is done for good.
             let prev_file = self.file(&prev)?;
             let e = map.get_mut(&prev).expect("found above");
             e.owned = false;
             Self::release(e, &prev_file, u64::MAX, true)?;
         }
-        Ok(Committed::Written)
+        Ok(())
     }
 
     /// Raise `e`'s high-water to `high_water` and, if `delete`, delete its file if at or below it.
@@ -335,19 +341,23 @@ impl Store {
         Self::release(Self::entry(&mut map, id, &file), &file, high_water, true)
     }
 
-    /// The user recovered `id` into the current page: it is that page's (a reload orphans and
-    /// re-offers it) even before its first commit. Nothing is deleted; if the page already owns
-    /// another id (it typed before the prompt), that stays the owner until the page commits.
-    /// `generation`: the snapshot's, as just read (an id not seen yet isn't read again).
-    pub fn adopt(&self, id: &str, generation: u64) -> Result<(), String> {
+    /// The page that asked during `epoch` installed the recovered `id` (its Save/Don't Save guard
+    /// passed and the load succeeded): `id` is that page's even before its first commit, so a
+    /// reload orphans and re-offers it — exactly as a commit would make it the page's, including
+    /// releasing the document it replaced. A page that reloaded since: nothing.
+    /// `generation`: the snapshot's (an id not seen yet isn't read again).
+    pub fn adopt(&self, id: &str, generation: u64, epoch: u64) -> Result<(), String> {
+        if !self.primary() {
+            return Ok(());
+        }
         self.file(id)?;
         let mut map = self.entries();
-        if map.values().any(|e| e.owned) {
+        if epoch != self.epoch() {
             return Ok(());
         }
         // Its `orphaned` flag stays: this page was offered already, and a reload sets it anyway.
-        map.entry(id.to_owned()).or_insert_with(|| Entry { on_disk: Some(generation), ..Entry::default() }).owned = true;
-        Ok(())
+        map.entry(id.to_owned()).or_insert_with(|| Entry { on_disk: Some(generation), ..Entry::default() });
+        self.own(&mut map, id)
     }
 
     /// Quitting was approved: delete the current page's snapshot (its document was saved or
@@ -465,10 +475,10 @@ fn text(s: &Snapshot) -> (String, String) {
 
 /// Acts on the user's choice. Recover: the original path is granted again (the user chose this
 /// document); the snapshot stays on disk until saved or discarded.
+/// The page takes the id only once it installed the snapshot (`recovery_adopt`).
 fn resolve(store: &Store, grants: &Grants, s: Snapshot, choice: Choice) -> Result<Option<Snapshot>, String> {
     match choice {
         Choice::Recover => {
-            store.adopt(&s.id, s.generation)?;
             if let Some(p) = &s.path {
                 grants.grant_recovered(Path::new(p));
             }
@@ -499,6 +509,20 @@ pub async fn recovery_commit<R: Runtime>(app: AppHandle<R>, snapshot: Snapshot) 
     })
         .await
         .map_err(|e| format!("Could not write recovery snapshot: {e}"))?
+}
+
+/// The page installed recovered snapshot `id` (see [`Store::adopt`]). The page's epoch is taken at
+/// invocation, like a commit's.
+#[tauri::command]
+pub async fn recovery_adopt<R: Runtime>(app: AppHandle<R>, id: String, generation: u64) -> Result<(), String> {
+    let epoch = app.state::<Store>().epoch();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = app.state::<Store>();
+        store.before_job();
+        store.adopt(&id, generation, epoch)
+    })
+        .await
+        .map_err(|e| format!("Could not record the recovered document: {e}"))?
 }
 
 #[tauri::command]
@@ -992,12 +1016,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn recovered_id_is_owned_before_its_first_commit_so_a_reload_re_offers_it() {
+    fn recovered_and_installed_id_is_owned_before_its_first_commit_so_a_reload_re_offers_it() {
         let (_d, s) = store();
         s.commit(snap(ID, 5, "crashed")).unwrap();
         s.page_loaded();
         let got = resolve(&s, &Grants::default(), s.offer().unwrap(), Choice::Recover).unwrap().unwrap();
-        assert_eq!(got.id, ID);
+        s.adopt(&got.id, got.generation, s.epoch()).unwrap(); // the frontend installed it
         assert!(s.offer().is_none());
         s.page_loaded(); // crashes again before any edit
         assert_eq!(s.offer().unwrap().text, "crashed");
@@ -1005,7 +1029,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn recover_after_typing_keeps_the_typed_document_owned() {
+    fn recover_cancelled_at_the_guard_keeps_the_offered_snapshot() {
         let (_d, s) = store();
         let typed = "11111111-2222-3333-4444-555555555555";
         s.commit(snap(ID, 5, "crashed")).unwrap();
@@ -1013,8 +1037,68 @@ pub(crate) mod tests {
         let offered = s.offer().unwrap();
         s.commit(snap(typed, 1, "typed before the prompt")).unwrap();
         resolve(&s, &Grants::default(), offered, Choice::Recover).unwrap();
-        s.close(); // e.g. the user cancelled the Save guard for the typed text, then quit
-        assert!(on_disk(&s, ID).is_some(), "not adopted: kept for the next launch");
+        // The Save/Don't Save guard was cancelled: no adopt. The typed doc keeps committing.
+        s.commit(snap(typed, 2, "typed more")).unwrap();
+        s.close();
+        assert!(on_disk(&s, ID).is_some(), "not installed: kept for the next launch");
+    }
+
+    #[test]
+    fn adopt_after_the_guard_replaces_the_typed_document() {
+        let (_d, s) = store();
+        let typed = "11111111-2222-3333-4444-555555555555";
+        s.commit(snap(ID, 5, "crashed")).unwrap();
+        s.page_loaded();
+        let offered = s.offer().unwrap();
+        s.commit(snap(typed, 1, "typed, then Don't Save")).unwrap();
+        resolve(&s, &Grants::default(), offered, Choice::Recover).unwrap();
+        s.adopt(ID, 5, s.epoch()).unwrap();
+        assert!(on_disk(&s, typed).is_none(), "the replaced document is done");
+        assert_eq!(s.commit(snap(typed, 2, "late")).unwrap(), Committed::Stale);
+        s.page_loaded();
+        assert_eq!(s.offer().unwrap().text, "crashed");
+    }
+
+    #[test]
+    fn adopt_from_a_page_that_reloaded_since_does_nothing() {
+        let (_d, s) = store();
+        s.commit(snap(ID, 5, "crashed")).unwrap();
+        s.page_loaded();
+        let offered = s.offer().unwrap();
+        let epoch = s.epoch();
+        s.page_loaded(); // nothing owned: no new offer
+        s.adopt(&offered.id, offered.generation, epoch).unwrap();
+        let fresh = "11111111-2222-3333-4444-555555555555";
+        s.commit(snap(fresh, 1, "next page's own")).unwrap();
+        assert!(on_disk(&s, ID).is_some(), "not adopted, so not released by the next page's commit");
+    }
+
+    #[test]
+    fn adopt_command_takes_the_epoch_at_invocation() {
+        let fresh = "11111111-2222-3333-4444-555555555555";
+        // `reload_before_job`: the page reloads between the invoke and the blocking job.
+        let adopt_then_commit_fresh = |reload_before_job: bool| {
+            let (d, s) = store();
+            s.commit(snap(ID, 5, "crashed")).unwrap();
+            let dir = s.dir.clone().unwrap();
+            s.release_lock();
+            let store = Store::new(Some(dir.clone()));
+            store.page_loaded(); // the page that is offered ID
+            if reload_before_job {
+                store.set_before_job(Store::page_loaded);
+            }
+            let builder = tauri::test::mock_builder().manage(Grants::default()).manage(store);
+            let body = serde_json::json!({ "id": ID, "generation": 5 });
+            let (app, got) = crate::ipc_test::invoke_keeping(builder, "recovery_adopt", body);
+            assert_eq!(got.unwrap(), serde_json::Value::Null);
+            // The current page then commits its own document.
+            app.state::<Store>().commit(snap(fresh, 1, "current page's")).unwrap();
+            let kept = dir.join(format!("{ID}.json")).exists();
+            drop(d);
+            kept
+        };
+        assert!(!adopt_then_commit_fresh(false), "adopted, then replaced: released");
+        assert!(adopt_then_commit_fresh(true), "the asking page was gone: not adopted, kept");
     }
 
     #[test]
@@ -1039,6 +1123,10 @@ pub(crate) mod tests {
         assert_eq!(next.offer().unwrap().text, "first process's open draft");
         assert!(!dir.join(".tmpInFlight").exists());
         assert!(dir.join(LOCK_FILE).exists(), "the lock file isn't cleaned up or listed");
+        // Adopting (or closing) there touches nothing either: the id stays the primary's.
+        second.adopt(ID, 1, second.epoch()).unwrap();
+        second.close();
+        assert_eq!(on_disk(&next, ID).unwrap().text, "first process's open draft");
         // A secondary started while the first was primary stays without snapshots.
         assert_eq!(second.commit(snap(own, 2, "still second's")).unwrap(), Committed::Unavailable);
     }
@@ -1125,5 +1213,22 @@ pub(crate) mod tests {
         let body = serde_json::json!({ "id": ID, "highWater": 1 });
         assert_eq!(crate::ipc_test::invoke(builder, "recovery_discard", body).unwrap(), serde_json::Value::Null);
         assert!(!dir.join(format!("{ID}.json")).exists());
+    }
+
+
+
+    #[test]
+    fn v_adoption_cancelled_guard_preserves_the_offered_snapshot() {
+        let (_d, s) = store();
+        let typed = "11111111-2222-3333-4444-555555555555";
+        s.commit(snap(ID, 5, "crashed work to recover")).unwrap();
+        s.page_loaded();
+        let offered = s.offer().unwrap();
+        // The new page has typed in its Untitled doc, but its first autosave has not run.
+        // take_recovery resolves Recover before controller.recover asks its Save guard.
+        resolve(&s, &Grants::default(), offered, Choice::Recover).unwrap();
+        // The frontend guard is cancelled: Untitled remains current. Its first timer now fires.
+        assert_eq!(s.commit(snap(typed, 1, "typed before recovery prompt")).unwrap(), Committed::Written);
+        assert_eq!(on_disk(&s, ID).map(|x| x.text), Some("crashed work to recover".into()));
     }
 }

@@ -97,6 +97,7 @@ commands![
     files::pick_open_path,
     files::pick_save_path,
     prompt::ask_external_change,
+    recovery::recovery_adopt,
     recovery::recovery_commit,
     recovery::recovery_discard,
     recovery::take_recovery,
@@ -181,6 +182,20 @@ pub(crate) mod ipc_test {
         cmd: &str,
         body: serde_json::Value,
     ) -> Result<serde_json::Value, serde_json::Value> {
+        let (app, got) = invoke_keeping(builder, cmd, body);
+        // The test app is never dropped: end its run as an exit would, releasing the recovery lock.
+        if let Some(store) = tauri::Manager::try_state::<crate::recovery::Store>(&app) {
+            store.release_lock();
+        }
+        got
+    }
+
+    /// [`invoke`], handing back the still-running app to inspect afterwards.
+    pub fn invoke_keeping(
+        builder: tauri::Builder<MockRuntime>,
+        cmd: &str,
+        body: serde_json::Value,
+    ) -> (tauri::App<MockRuntime>, Result<serde_json::Value, serde_json::Value>) {
         let app = builder.invoke_handler(crate::handlers()).build(mock_context(noop_assets())).unwrap();
         let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
         let req = InvokeRequest {
@@ -193,11 +208,7 @@ pub(crate) mod ipc_test {
             invoke_key: INVOKE_KEY.to_string(),
         };
         let got = get_ipc_response(&webview, req).map(|b| b.deserialize::<serde_json::Value>().unwrap());
-        // The test app is never dropped: end its run as an exit would, releasing the recovery lock.
-        if let Some(store) = tauri::Manager::try_state::<crate::recovery::Store>(&app) {
-            store.release_lock();
-        }
-        got
+        (app, got)
     }
 }
 
@@ -256,7 +267,7 @@ mod tests {
     fn commands_are_routed_through_handlers() {
         let app = || manage_state(mock_builder(), None, Grants::default(), Instant::now());
         // Missing arguments fail in argument parsing, after routing and before any I/O or panel.
-        for cmd in ["read_file", "write_file", "pick_save_path", "ask_external_change", "recovery_commit", "recovery_discard"] {
+        for cmd in ["read_file", "write_file", "pick_save_path", "ask_external_change", "recovery_commit", "recovery_discard", "recovery_adopt"] {
             let err = ipc_test::invoke(app(), cmd, serde_json::json!({})).unwrap_err().to_string();
             assert!(err.contains("missing required key"), "{cmd}: {err}");
         }

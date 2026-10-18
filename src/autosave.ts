@@ -8,6 +8,7 @@ export type Committed = "written" | "stale" | "unavailable";
 export interface SnapshotStore {
   commit(snapshot: Snapshot): Promise<Committed>;
   discard(id: string, highWater: number): Promise<void>;
+  adopt(id: string, generation: number): Promise<void>;
 }
 
 export interface Snapshotted {
