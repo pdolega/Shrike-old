@@ -6,9 +6,13 @@
 //! end means. rfd reports a button's label only for that exact button, so here only an explicit
 //! Overwrite or Reload click acts; anything else is Cancel.
 
+use std::future::Future;
+use std::pin::Pin;
+
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 use serde::Serialize;
-use tauri::{Runtime, Window};
+use tauri::{AppHandle, Manager, Runtime, Window};
 
 use crate::files::Conflict;
 
@@ -49,24 +53,102 @@ fn text(name: &str, change: Conflict) -> (String, &'static str) {
     )
 }
 
+/// A window a sheet can attach to.
+pub trait Parent: HasWindowHandle + HasDisplayHandle {}
+impl<T: HasWindowHandle + HasDisplayHandle> Parent for T {}
+
+pub type Shown = Pin<Box<dyn Future<Output = MessageDialogResult> + Send>>;
+
+/// The native-dialog boundary: shows a warning with `title`, `detail` and `buttons` on `parent` and
+/// reports how it ended. Production: [`Sheet`]; tests swap in a fake (no GUI).
+pub trait Dialog: Send + Sync {
+    fn show(&self, parent: &dyn Parent, title: String, detail: &str, buttons: MessageButtons) -> Shown;
+}
+
+/// rfd sheet on the parent window.
+pub struct Sheet;
+
+impl Dialog for Sheet {
+    fn show(&self, parent: &dyn Parent, title: String, detail: &str, buttons: MessageButtons) -> Shown {
+        let dialog = AsyncMessageDialog::new()
+            .set_level(MessageLevel::Warning)
+            .set_title(title)
+            .set_description(detail)
+            .set_buttons(buttons)
+            .set_parent(parent);
+        Box::pin(dialog.show())
+    }
+}
+
+/// Managed state: the [`Dialog`] the prompt commands use.
+pub struct Dialogs(pub Box<dyn Dialog>);
+
 /// A sheet on `window`; resolves to the user's choice.
 #[tauri::command]
-pub async fn ask_external_change<R: Runtime>(window: Window<R>, name: String, change: Conflict) -> ExternalChoice {
+pub async fn ask_external_change<R: Runtime>(
+    app: AppHandle<R>,
+    window: Window<R>,
+    name: String,
+    change: Conflict,
+) -> ExternalChoice {
     let (title, detail) = text(&name, change);
-    let result = AsyncMessageDialog::new()
-        .set_level(MessageLevel::Warning)
-        .set_title(title)
-        .set_description(detail)
-        .set_buttons(buttons())
-        .set_parent(&window)
-        .show()
-        .await;
-    choice(&result)
+    let shown = app.state::<Dialogs>().0.show(&window, title, detail, buttons());
+    choice(&shown.await)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// (title, button labels) of a dialog shown.
+    type Seen = (String, Vec<String>);
+
+    /// Ends every dialog with `result`; records what was shown.
+    struct Fake {
+        result: MessageDialogResult,
+        shown: Arc<Mutex<Vec<Seen>>>,
+    }
+
+    impl Dialog for Fake {
+        fn show(&self, _: &dyn Parent, title: String, _: &str, buttons: MessageButtons) -> Shown {
+            let labels = match buttons {
+                MessageButtons::YesNoCancelCustom(a, b, c) => vec![a, b, c],
+                other => vec![format!("{other:?}")],
+            };
+            self.shown.lock().unwrap().push((title, labels));
+            let result = self.result.clone();
+            Box::pin(async move { result })
+        }
+    }
+
+    /// The real command through the app's IPC handler, with the dialog ending in `result`.
+    fn ask(result: MessageDialogResult) -> (serde_json::Value, Vec<Seen>) {
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let fake = Fake { result, shown: shown.clone() };
+        let builder = tauri::test::mock_builder().manage(Dialogs(Box::new(fake)));
+        let body = serde_json::json!({ "name": "a.md", "change": "changed" });
+        let answer = crate::ipc_test::invoke(builder, "ask_external_change", body).unwrap();
+        let shown = shown.lock().unwrap().clone();
+        (answer, shown)
+    }
+
+    #[test]
+    fn command_acts_only_on_an_explicit_overwrite_or_reload_click() {
+        assert_eq!(ask(MessageDialogResult::Custom("Overwrite".into())).0, "overwrite");
+        assert_eq!(ask(MessageDialogResult::Custom("Reload".into())).0, "reload");
+        assert_eq!(ask(MessageDialogResult::Custom("Cancel".into())).0, "cancel");
+        // Not a button: rfd's Cancel for any other end of the dialog.
+        assert_eq!(ask(MessageDialogResult::Cancel).0, "cancel");
+        assert_eq!(ask(MessageDialogResult::Ok).0, "cancel");
+    }
+
+    #[test]
+    fn command_shows_cancel_first_and_names_the_file() {
+        let (_, shown) = ask(MessageDialogResult::Cancel);
+        let want = ("“a.md” was changed by another application since you opened or last saved it.".to_owned(), vec!["Cancel".to_owned(), "Reload".into(), "Overwrite".into()]);
+        assert_eq!(shown, [want]);
+    }
 
     #[test]
     fn only_an_explicit_overwrite_or_reload_click_acts() {

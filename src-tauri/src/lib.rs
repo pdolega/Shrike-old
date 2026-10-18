@@ -93,6 +93,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(InitialFile(Mutex::new(initial)))
         .manage(grants)
+        .manage(prompt::Dialogs(Box::new(prompt::Sheet)))
         .manage(TerminateGuard::default())
         .manage(Started(started))
         .menu(menu::build)

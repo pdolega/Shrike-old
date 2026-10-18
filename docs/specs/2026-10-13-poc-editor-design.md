@@ -26,7 +26,7 @@ Foundation for later AI + MCP work; none of that is in scope here.
 | Rendered view | Headings (ATX `#` and setext `===`/`---`) sized by level; bold, italic, inline code, links, block quotes, fenced code styled; markdown markers (`#`, `===`, `**`, `*`, `` ` ``, `[]()` syntax and destination/title of labeled links) hidden except on lines containing the cursor/selection. Bare URLs and `<autolinks>` stay visible. |
 | Source view | Same text, no hiding; light syntax colouring. |
 | Toggle | ⌘/ switches views. Text, cursor, selection, scroll position, undo history unchanged. |
-| New / Open / Save / Save As | ⌘N, ⌘O, ⌘S, ⇧⌘S. Native dialogs (`tauri-plugin-dialog`). |
+| New / Open / Save / Save As | ⌘N, ⌘O, ⌘S, ⇧⌘S. Native dialogs (`tauri-plugin-dialog`). Exception: a prompt that must fail closed (#10's Overwrite / Reload / Cancel) is shown by a Rust command (`prompt.rs`, rfd directly), because the plugin maps any unexpected dialog end to the label of its cancel-slot button. |
 | Title + dirty state | Window title `name.md` + `•` when unsaved. |
 | Close guard | Single-window app: closing the window quits. ⌘W, red close button, ⌘Q, Dock → Quit, ⌘N, ⌘O and Finder-open with unsaved changes → Save / Don't Save / Cancel. (Dock Quit depends on Tauri delivering `ExitRequested`; verified manually, documented as a known gap if it doesn't.) |
 | CLI open | `shrike path/to/file.md` (or `open -a Shrike file.md`) opens that file. |

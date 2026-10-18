@@ -62,24 +62,21 @@ fn conflict(target: &Path, expected: &str) -> std::io::Result<Option<Conflict>> 
 /// Residual: a change between that last check and the rename is overwritten (closing it needs
 /// locking; out of scope). Returns the written file's identity and baseline.
 fn write_at(target: &Path, contents: &str, expected: Option<&str>) -> Result<Result<(FileId, String), Conflict>, String> {
-    write_at_racing(target, contents, expected, |_| {})
+    write_at_with(target, contents, expected, || {}, |tmp, target| tmp.persist(target))
 }
 
-/// Points in a save where a test makes another process's change land.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum Race {
-    /// The temp file is ready; the final check and the rename are next.
-    BeforeRename,
-    /// Right after the rename, before anything else looks at the target.
-    AfterRename,
-}
+/// The rename step of a save: `NamedTempFile::persist`, or (tests) persist plus another process's
+/// write landing before persist even returns.
+type PersistResult = Result<fs::File, tempfile::PersistError>;
 
-/// [`write_at`], calling `racer` at each [`Race`] point (tests only; `write_at` passes a no-op).
-fn write_at_racing(
+/// [`write_at`] with its test seams: `before_rename` runs once the temp file is ready (before the
+/// final check); `persist` does the rename. `write_at` passes a no-op and the real persist.
+fn write_at_with(
     target: &Path,
     contents: &str,
     expected: Option<&str>,
-    mut racer: impl FnMut(Race),
+    before_rename: impl FnOnce(),
+    persist: impl FnOnce(tempfile::NamedTempFile, &Path) -> PersistResult,
 ) -> Result<Result<(FileId, String), Conflict>, String> {
     let fail = |e: std::io::Error| format!("Could not save {}: {e}", target.display());
     let check = || match expected {
@@ -111,13 +108,11 @@ fn write_at_racing(
     // The temp file's own state, before the rename (which keeps dev/ino/mtime/size): stat after it
     // could absorb an in-place write landing right after our rename into the next save's baseline.
     let meta = tmp.as_file().metadata().map_err(fail)?;
-    racer(Race::BeforeRename);
+    before_rename();
     if let Some(c) = check()? {
         return Ok(Err(c)); // the temp file is removed on drop
     }
-    let renamed = tmp.persist(target);
-    racer(Race::AfterRename);
-    renamed.map_err(|e| fail(e.error))?;
+    persist(tmp, target).map_err(|e| fail(e.error))?;
     Ok(Ok(((meta.dev(), meta.ino()), baseline(&meta))))
 }
 
@@ -628,12 +623,9 @@ mod tests {
         let (_d, dir) = dir();
         let p = dir.join("a.md");
         let (_g, b) = loaded(&p, "old");
-        let racer = |at| {
-            if at == Race::BeforeRename {
-                fs::write(&p, "external").unwrap();
-            }
-        };
-        assert_eq!(write_at_racing(&p, "mine", Some(&b), racer).unwrap(), Err(Conflict::Changed));
+        let racer = || fs::write(&p, "external").unwrap();
+        let res = write_at_with(&p, "mine", Some(&b), racer, |tmp, target| tmp.persist(target));
+        assert_eq!(res.unwrap(), Err(Conflict::Changed));
         assert_eq!(fs::read_to_string(&p).unwrap(), "external");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "temp file removed");
     }
@@ -643,15 +635,16 @@ mod tests {
         let (_d, dir) = dir();
         let p = dir.join("a.md");
         let (g, b) = loaded(&p, "old");
-        let racer = |at| {
-            if at == Race::AfterRename {
-                assert_eq!(fs::read_to_string(&p).unwrap(), "new");
-                let f = OpenOptions::new().write(true).open(&p).unwrap();
-                (&f).write_all(b"NEW").unwrap();
-                f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
-            }
+        // Lands inside the rename step: nothing after persist can run before it.
+        let persist = |tmp: tempfile::NamedTempFile, target: &Path| -> PersistResult {
+            let file = tmp.persist(target)?;
+            assert_eq!(fs::read_to_string(target).unwrap(), "new");
+            let f = OpenOptions::new().write(true).open(target).unwrap();
+            (&f).write_all(b"NEW").unwrap();
+            f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+            Ok(file)
         };
-        let (_, b2) = write_at_racing(&p, "new", Some(&b), racer).unwrap().unwrap();
+        let (_, b2) = write_at_with(&p, "new", Some(&b), || {}, persist).unwrap().unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), "NEW");
         assert_eq!(save_granted(&g, &p, "mine", Some(&b2)).unwrap(), Written::Changed);
         assert_eq!(fs::read_to_string(&p).unwrap(), "NEW");
