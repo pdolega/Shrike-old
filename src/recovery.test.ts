@@ -4,6 +4,7 @@ import { undo } from "@codemirror/commands";
 import { applyChanges, getIdentity, getPersisted, payloadChanged } from "./bridge";
 import { Autosave, SNAPSHOT_INTERVAL_MS, type Committed, type SnapshotStore } from "./autosave";
 import { DocumentController, type ExternalChoice, type Host, type SaveChoice, type Snapshot } from "./controller";
+import { EditorView, type ViewUpdate } from "@codemirror/view";
 import { persistedChange } from "./editor";
 
 // End to end over the controller, the scheduler and a model of recovery.rs's store. "Forced
@@ -112,15 +113,17 @@ function launch(disk: Disk, opts: Opts = {}) {
   const editor = {
     getState: () => state,
     setState: (s: EditorState) => void (state = s),
+    dispatch: (spec: TransactionSpec) => dispatch(spec),
     setEditable: () => {},
   };
   const c = new DocumentController(host, editor, () => autosave.changed(), store);
   const autosave = new Autosave(store, c);
-  /** What an EditorView does: apply, then run the update listener (editor.ts). */
+  /** What an EditorView does: apply, then run the state's real update listeners (editor.ts),
+   *  which call the controller's onDocChanged. */
   const dispatch = (spec: TransactionSpec) => {
     const startState = state;
     state = state.update(spec).state;
-    if (persistedChange({ state, startState })) autosave.changed();
+    for (const listener of state.facet(EditorView.updateListener)) listener({ state, startState } as ViewUpdate);
   };
   const type = (text: string) => dispatch({ changes: { from: state.doc.length, insert: text }, userEvent: "input.type" });
   const undoOnce = () => undo({ state, dispatch: (tr) => dispatch(tr) });
@@ -593,5 +596,141 @@ describe("generation (#13 payload hook)", () => {
     const state = startState.update({ selection: { anchor: 0 } }).state;
     expect(persistedChange({ state, startState })).toBe(false);
     expect(persistedChange({ state: startState.update({ effects: payloadChanged.of(null) }).state, startState })).toBe(true);
+  });
+});
+
+describe("round 1 regressions", () => {
+  test("Save As with an in-flight edit must not recover into the old file", async () => {
+    const disk = new Disk();
+    disk.files["/a.md"] = "A";
+    let run!: ReturnType<typeof launch>;
+    run = launch(disk, { duringWrite: async () => {
+      run.type("y");
+      await vi.advanceTimersByTimeAsync(SNAPSHOT_INTERVAL_MS);
+      await run.autosave.idle();
+    } });
+    await run.c.openPath("/a.md");
+    run.type("x");
+    await run.tick();
+    expect(await run.c.saveAs()).toBe(true);
+    expect(run.c.path).toBe("/new.md");
+    expect(disk.files["/new.md"]).toBe("Ax");
+    expect(onDisk(disk)).toEqual(["Axy"]);
+    // No further edits; allow even an extra interval before the crash.
+    await run.tick();
+    const next = launch(disk);
+    expect(await next.c.recover()).toBe(true);
+    expect(await next.c.save()).toBe(true);
+    expect(disk.files["/a.md"]).toBe("A");
+    expect(disk.files["/new.md"]).toBe("Axy");
+  });
+
+  test("a snapshot of edits during Save must use the successful save's baseline", async () => {
+    const disk = new Disk();
+    disk.files["/a.md"] = "A";
+    let run!: ReturnType<typeof launch>;
+    run = launch(disk, { duringWrite: async () => {
+      run.type("y");
+      await vi.advanceTimersByTimeAsync(SNAPSHOT_INTERVAL_MS);
+      await run.autosave.idle();
+    } });
+    await run.c.openPath("/a.md");
+    run.type("x");
+    expect(await run.c.save()).toBe(true);
+    await run.tick();
+    const next = launch(disk);
+    expect(await next.c.recover()).toBe(true);
+    expect(await next.c.save()).toBe(true);
+    expect(next.host.askExternalChange).not.toHaveBeenCalled();
+  });
+
+  test("a transient failed snapshot is retried while dirty without another keystroke", async () => {
+    const disk = new Disk();
+    const run = launch(disk);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const commit = vi.spyOn(run.store, "commit").mockRejectedValueOnce("transient I/O failure");
+    try {
+      run.type("draft");
+      await run.tick();
+      expect(commit).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await run.autosave.idle();
+      expect(onDisk(disk)).toEqual(["draft"]);
+    } finally { error.mockRestore(); }
+  });
+  test("Save As with an edit during the write: the snapshot moves to the new path and baseline", async () => {
+    const disk = new Disk();
+    disk.files["/a.md"] = "A";
+    let run!: ReturnType<typeof launch>;
+    run = launch(disk, { duringWrite: async () => {
+      run.type("y");
+      await vi.advanceTimersByTimeAsync(SNAPSHOT_INTERVAL_MS);
+      await run.autosave.idle();
+    } });
+    await run.c.openPath("/a.md");
+    run.type("x");
+    expect(await run.c.saveAs()).toBe(true);
+    await run.tick();
+    const [s] = disk.snapshots.values();
+    expect(disk.snapshots.size).toBe(1);
+    expect(s.path).toBe("/new.md");
+    expect(s.baseline).toBe(disk.stamp("/new.md"));
+    expect(s.text).toBe("Axy");
+  });
+
+  test("ordinary Save with an edit during the write: the snapshot gets the post-save baseline", async () => {
+    const disk = new Disk();
+    disk.files["/a.md"] = "A";
+    let run!: ReturnType<typeof launch>;
+    run = launch(disk, { duringWrite: async () => {
+      run.type("y");
+      await vi.advanceTimersByTimeAsync(SNAPSHOT_INTERVAL_MS);
+      await run.autosave.idle();
+    } });
+    await run.c.openPath("/a.md");
+    const loaded = disk.stamp("/a.md");
+    run.type("x");
+    expect(await run.c.save()).toBe(true);
+    expect([...disk.snapshots.values()][0].baseline).toBe(loaded); // taken mid-write
+    await run.tick();
+    expect([...disk.snapshots.values()][0].baseline).toBe(disk.stamp("/a.md"));
+    expect(disk.stamp("/a.md")).not.toBe(loaded);
+  });
+
+  test("type + delete during the write (clean after the save): the snapshot is gone", async () => {
+    const disk = new Disk();
+    disk.files["/a.md"] = "A";
+    let run!: ReturnType<typeof launch>;
+    run = launch(disk, { duringWrite: async () => {
+      run.type("y");
+      await vi.advanceTimersByTimeAsync(SNAPSHOT_INTERVAL_MS);
+      await run.autosave.idle();
+      run.dispatch({ changes: { from: 2, to: 3 } }); // delete it again: back to the text being saved
+    } });
+    await run.c.openPath("/a.md");
+    run.type("x");
+    expect(await run.c.save()).toBe(true);
+    expect(run.c.isDirty()).toBe(false);
+    await run.tick();
+    expect(disk.snapshots.size).toBe(0);
+    expect(await launch(disk).c.recover()).toBe(false);
+  });
+
+  test("a persistently failing store keeps retrying while dirty, and stops once clean", async () => {
+    const disk = new Disk();
+    const run = launch(disk);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const commit = vi.spyOn(run.store, "commit").mockRejectedValue("disk full");
+    try {
+      run.type("x");
+      await vi.advanceTimersByTimeAsync(3 * SNAPSHOT_INTERVAL_MS);
+      await run.autosave.idle();
+      expect(commit.mock.calls.length).toBeGreaterThanOrEqual(3);
+      run.undoOnce(); // clean: the next tick discards, then nothing more
+      await run.tick();
+      const n = commit.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(5 * SNAPSHOT_INTERVAL_MS);
+      expect(commit.mock.calls.length).toBe(n);
+    } finally { error.mockRestore(); }
   });
 });

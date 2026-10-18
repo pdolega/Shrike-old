@@ -27,7 +27,7 @@ use rfd::{MessageButtons, MessageDialogResult};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime, Window};
 
-use crate::grants::Grants;
+use crate::grants::{recovery_file, Grants};
 use crate::prompt::Dialogs;
 
 /// Snapshot format version. A file with another version is never read (nor offered).
@@ -107,13 +107,11 @@ pub struct Store {
     dir: Option<PathBuf>,
     entries: Mutex<HashMap<String, Entry>>,
     offered: AtomicBool,
+    /// Quitting was approved ([`Store::close`]): every later commit is dropped.
+    closed: AtomicBool,
 }
 
-/// Document ids are UUIDs (bridge.ts); anything that isn't a plain file-name-safe token is refused,
-/// so the webview can't name a file outside the recovery dir.
-fn valid_id(id: &str) -> bool {
-    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
+const TEMP_PREFIX: &str = ".tmp";
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -127,8 +125,16 @@ struct Header {
 }
 
 impl Store {
+    /// Removes temp files a crash mid-write left in `dir` (one run at a time: none is in flight).
     pub fn new(dir: Option<PathBuf>) -> Self {
-        Store { dir, entries: Mutex::default(), offered: AtomicBool::new(false) }
+        if let Some(entries) = dir.as_deref().and_then(|d| fs::read_dir(d).ok()) {
+            for e in entries.flatten() {
+                if e.file_name().to_string_lossy().starts_with(TEMP_PREFIX) {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+        Store { dir, entries: Mutex::default(), offered: AtomicBool::new(false), closed: AtomicBool::new(false) }
     }
 
     fn entries(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
@@ -140,10 +146,7 @@ impl Store {
     }
 
     fn file(&self, id: &str) -> Result<PathBuf, String> {
-        if !valid_id(id) {
-            return Err(format!("Invalid document id {id:?}."));
-        }
-        Ok(self.dir()?.join(format!("{id}.json")))
+        recovery_file(self.dir()?, id)
     }
 
     /// The id's entry, loading `on_disk` from its file the first time (a snapshot left by an
@@ -177,7 +180,7 @@ impl Store {
         s.saved_at = now_ms();
         let bytes = serde_json::to_vec(&s).map_err(|e| format!("Could not encode recovery snapshot: {e}"))?;
         // NamedTempFile is created 0600; the rename keeps that mode.
-        let mut tmp = tempfile::Builder::new().prefix(".tmp").tempfile_in(dir).map_err(fail)?;
+        let mut tmp = tempfile::Builder::new().prefix(TEMP_PREFIX).tempfile_in(dir).map_err(fail)?;
         tmp.write_all(&bytes).map_err(fail)?;
         tmp.as_file().sync_all().map_err(fail)?;
         Ok(Prepared { id: s.id, generation: s.generation, tmp })
@@ -187,6 +190,9 @@ impl Store {
     fn finish(&self, p: Prepared) -> Result<Committed, String> {
         let file = self.file(&p.id)?;
         let mut map = self.entries();
+        if self.closed.load(Ordering::SeqCst) {
+            return Ok(Committed::Stale);
+        }
         let e = Self::entry(&mut map, &p.id, &file);
         let above = |mark: Option<u64>| mark.is_none_or(|m| p.generation > m);
         if !above(e.high_water) || !above(e.on_disk) {
@@ -216,6 +222,24 @@ impl Store {
         Ok(())
     }
 
+    /// Quitting was approved: delete every snapshot this run committed — the open document's was
+    /// discarded already; any other id (e.g. one planted by a compromised webview) must not survive
+    /// a clean exit to be offered next launch — and drop all later commits. Under the lock, so a
+    /// commit can't land in between.
+    pub fn close(&self) {
+        let mut map = self.entries();
+        self.closed.store(true, Ordering::SeqCst);
+        for (id, e) in map.iter_mut() {
+            if e.live && e.on_disk.is_some() {
+                if let Ok(file) = self.file(id) {
+                    if fs::remove_file(file).is_ok() {
+                        e.on_disk = None;
+                    }
+                }
+            }
+        }
+    }
+
     /// True the first time only: recovery is offered once per run.
     fn claim_offer(&self) -> bool {
         !self.offered.swap(true, Ordering::SeqCst)
@@ -227,7 +251,7 @@ impl Store {
         let mut best: Option<Snapshot> = None;
         for entry in fs::read_dir(dir).ok()?.flatten() {
             let name = entry.file_name();
-            let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".json")).filter(|id| valid_id(id)) else {
+            let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".json")).filter(|id| recovery_file(dir, id).is_ok()) else {
                 continue;
             };
             if self.entries().get(id).is_some_and(|e| e.live) {
@@ -296,8 +320,9 @@ fn resolve(store: &Store, grants: &Grants, mut s: Snapshot, choice: Choice) -> R
     }
 }
 
-/// Commit a snapshot of the open document. Its path must be one this run has a grant for (the
-/// document's own), so a snapshot can't be used to have a later launch grant another file.
+/// Commit a snapshot of the open document. Its path must be one this run has a grant for, so a
+/// snapshot can't name a file the user never opened or saved here; snapshots under any other id
+/// don't survive a clean exit ([`Store::close`]).
 #[tauri::command]
 pub async fn recovery_commit<R: Runtime>(app: AppHandle<R>, snapshot: Snapshot) -> Result<Committed, String> {
     if let Some(p) = &snapshot.path {
@@ -660,6 +685,34 @@ mod tests {
         // Nothing left: no prompt.
         let (_, shown) = take(dir, Grants::default(), MessageDialogResult::Custom(RECOVER.into()));
         assert!(shown.is_empty());
+    }
+
+    #[test]
+    fn close_deletes_every_snapshot_of_this_run_and_drops_later_commits() {
+        let (_d, s) = store();
+        let earlier = "eeeeeeee-0000-0000-0000-000000000000";
+        s.commit(snap(earlier, 1, "from an earlier run")).unwrap();
+        let s = relaunch(&s);
+        let planted = "11111111-2222-3333-4444-555555555555";
+        s.commit(snap(ID, 2, "open document")).unwrap();
+        s.commit(snap(planted, 1, "planted")).unwrap();
+        s.close();
+        assert!(on_disk(&s, ID).is_none());
+        assert!(on_disk(&s, planted).is_none());
+        assert_eq!(on_disk(&s, earlier).unwrap().text, "from an earlier run", "not this run's: kept");
+        assert_eq!(s.commit(snap(ID, 3, "late")).unwrap(), Committed::Stale);
+        assert_eq!(files(&s), [format!("{earlier}.json")]);
+    }
+
+    #[test]
+    fn temp_files_left_by_a_crash_are_removed_at_launch() {
+        let (_d, s) = store();
+        s.commit(snap(ID, 1, "x")).unwrap();
+        let dir = s.dir().unwrap();
+        fs::write(dir.join(".tmpAbC123"), b"whole document").unwrap();
+        fs::write(dir.join("notes.txt"), b"not ours").unwrap();
+        let next = relaunch(&s);
+        assert_eq!(files(&next), [format!("{ID}.json"), "notes.txt".to_owned()]);
     }
 
     #[test]

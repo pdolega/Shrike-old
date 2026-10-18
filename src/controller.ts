@@ -1,6 +1,6 @@
-import type { EditorState, Text } from "@codemirror/state";
+import type { EditorState, Text, TransactionSpec } from "@codemirror/state";
 import { createEditorState, getMode } from "./editor";
-import { getIdentity, getPersisted, type Persisted } from "./bridge";
+import { getIdentity, getPersisted, metadataChanged, type Persisted } from "./bridge";
 import { DEFAULT_FORMAT, decode, encode, type FileFormat } from "./doc";
 
 export type SaveChoice = "save" | "discard" | "cancel";
@@ -56,6 +56,8 @@ export interface Host {
 export interface EditorHandle {
   getState(): EditorState;
   setState(s: EditorState): void;
+  /** Like a view dispatch: update listeners (onDocChanged) run. */
+  dispatch(spec: TransactionSpec): void;
   setEditable(on: boolean): void;
 }
 
@@ -288,6 +290,10 @@ export class DocumentController {
         // generation, so their snapshot is kept.
         const { id, generation } = getPersisted(state);
         await this.release(id, generation);
+        // Typed during the write: their snapshot (kept) may carry the old path/baseline, or they
+        // were undone back to the saved text. A newer generation makes the next tick re-commit
+        // with the new ones, or discard if clean.
+        if (this.persisted().generation > generation) this.editor.dispatch({ effects: metadataChanged.of(null) });
         return true;
       }
       const choice = await this.host.askExternalChange(displayName(path), written.status);

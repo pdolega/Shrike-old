@@ -31,6 +31,7 @@ function setup(files: Record<string, string> = {}, ask: () => Promise<SaveChoice
   const editor = {
     getState: () => state,
     setState: (s: EditorState) => void (state = s),
+    dispatch: (spec: TransactionSpec) => void (state = state.update(spec).state),
     setEditable: (on: boolean) => void (state = state.update({ effects: setEditableEffect(on) }).state),
   };
   const c = new DocumentController(host, editor, () => {});

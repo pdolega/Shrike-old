@@ -22,10 +22,12 @@ fn take_initial_file(state: tauri::State<InitialFile>) -> Option<String> {
     state.0.lock().unwrap().take()
 }
 
-/// The frontend approved quitting. A waiting Dock/logout/AppleScript terminate request gets its
+/// The frontend approved quitting (after deleting the open document's snapshot). This run's other
+/// snapshots are deleted too (`Store::close`), before anything exits. A waiting Dock/logout/AppleScript terminate request gets its
 /// YES reply (AppKit then terminates); otherwise exit.
 #[tauri::command]
-fn quit_app(guard: tauri::State<TerminateGuard>, native: tauri::State<NativeHandle>) {
+fn quit_app(guard: tauri::State<TerminateGuard>, native: tauri::State<NativeHandle>, store: tauri::State<recovery::Store>) {
+    store.close();
     guard.approve(&*native.0);
 }
 
@@ -287,7 +289,8 @@ mod tests {
         }
         let builder = mock_builder()
             .manage(guard.clone())
-            .manage(NativeHandle(Box::new(fake.clone())));
+            .manage(NativeHandle(Box::new(fake.clone())))
+            .manage(recovery::Store::new(None));
         (builder, fake, guard)
     }
 
@@ -316,6 +319,26 @@ mod tests {
         assert_eq!(guard.should_terminate(true, &fake), terminate::Decision::Now);
         ipc_test::invoke(b, "quit_guard_ready", serde_json::json!({})).unwrap();
         assert_eq!(guard.should_terminate(true, &fake), terminate::Decision::Later);
+    }
+
+    #[test]
+    fn quit_app_deletes_this_runs_snapshots_before_exiting() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("recovery");
+        let fake = Fake::default();
+        let b = mock_builder().manage(TerminateGuard::default()).manage(NativeHandle(Box::new(fake.clone())));
+        let store = recovery::Store::new(Some(dir.clone()));
+        let mut s: recovery::Snapshot = serde_json::from_value(serde_json::json!({
+            "id": "planted-1", "generation": 1, "revision": 1, "text": "x",
+            "format": { "bom": false, "eol": "\n", "mixed": false }, "path": null, "baseline": null
+        }))
+        .unwrap();
+        store.commit(s.clone()).unwrap();
+        s.id = "open-doc".into();
+        store.commit(s).unwrap();
+        ipc_test::invoke(b.manage(store), "quit_app", serde_json::json!({})).unwrap();
+        assert_eq!(fake.calls(), ["exit"]);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     }
 
     #[test]
