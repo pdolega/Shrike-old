@@ -29,7 +29,7 @@ export type ApplyResult = { ok: true; revision: number } | { ok: false; code: Ap
 export interface EditTarget {
   readonly state: EditorState;
   dispatch(spec: TransactionSpec): void;
-  isBusy?(): boolean;
+  isBusy(): boolean;
 }
 
 export const AGENT_USER_EVENT = "input.mcp";
@@ -67,14 +67,15 @@ function badOffset(state: EditorState, pos: number): boolean {
 
 const fail = (code: ApplyError, message: string): ApplyResult => ({ ok: false, code, message });
 
-/** Validate everything against the current state; null = OK to dispatch. */
-function check(target: EditTarget, documentId: string, revision: number, changes: readonly Change[]): ApplyResult | null {
+/** Validate everything against the current state; returns the changes sorted for dispatch, or the error. */
+function check(target: EditTarget, documentId: string, revision: number, changes: readonly Change[]): ApplyResult | Change[] {
   const state = target.state;
   if (state.readOnly) return fail("closing", "the editor is frozen");
-  if (target.isBusy?.()) return fail("busy", "another action is in progress");
+  if (target.isBusy()) return fail("busy", "another action is in progress");
   if (changes.length === 0) return fail("invalid_arguments", "no changes");
   for (const [i, c] of changes.entries()) {
     // Inserts must already be in the doc's form (doc.ts): `\n`-only, no BOM characters.
+    // Defense in depth: #9 normalizes agent text (\r\n, \r → \n) before calling.
     if (typeof c.insert !== "string") return fail("invalid_arguments", `change ${i}: insert is not a string`);
     if (/[\r\uFEFF]/.test(c.insert)) return fail("invalid_arguments", `change ${i}: insert contains \\r or U+FEFF`);
     if (!Number.isInteger(c.from) || !Number.isInteger(c.to)) return fail("invalid_arguments", `change ${i}: offsets must be integers`);
@@ -82,17 +83,19 @@ function check(target: EditTarget, documentId: string, revision: number, changes
   const cur = getIdentity(state);
   if (documentId !== cur.id) return fail("wrong_document", "the open document was replaced since it was read");
   if (revision !== cur.revision) return fail("stale_revision", `document changed since revision ${revision}; current revision is ${cur.revision}`);
-  let prevTo = 0;
-  for (const [i, c] of changes.entries()) {
+  for (const [i, c] of changes.entries())
     if (badOffset(state, c.from) || badOffset(state, c.to) || c.from > c.to)
       return fail("out_of_range", `change ${i}: [${c.from}, ${c.to}) is not a range of the document (length ${state.doc.length})`);
-    if (c.from < prevTo) return fail("overlapping_edits", `change ${i} starts before the previous one ends`);
-    prevTo = c.to;
-  }
-  return null;
+  // Any input order: stable sort by (from, to), so an insert at a replacement's start goes before
+  // it and equal insertion points keep input order; then only real overlaps fail (touching is fine).
+  const sorted = changes.map(({ from, to, insert }) => ({ from, to, insert })).sort((a, b) => a.from - b.from || a.to - b.to);
+  for (let i = 1; i < sorted.length; i++)
+    if (sorted[i].from < sorted[i - 1].to)
+      return fail("overlapping_edits", `[${sorted[i - 1].from}, ${sorted[i - 1].to}) and [${sorted[i].from}, ${sorted[i].to}) overlap`);
+  return sorted;
 }
 
-/** Apply `changes` (pre-edit coordinates, ascending, touching allowed) plus `effects` as one
+/** Apply `changes` (pre-edit coordinates, any order, touching allowed) plus `effects` as one
  *  transaction and one undo step that never merges with human edits. Any failure: no mutation. */
 export function applyChanges(
   target: EditTarget,
@@ -101,10 +104,12 @@ export function applyChanges(
   changes: readonly Change[],
   effects?: readonly StateEffect<unknown>[],
 ): ApplyResult {
-  const err = check(target, documentId, revision, changes);
-  if (err) return err;
+  const sorted = check(target, documentId, revision, changes);
+  if (!Array.isArray(sorted)) return sorted;
+  // Nothing to do (only empty inserts, no effects): no dispatch, so history isn't split.
+  if (!effects?.length && target.state.changes(sorted).empty) return { ok: true, revision };
   target.dispatch({
-    changes: changes.map(({ from, to, insert }) => ({ from, to, insert })),
+    changes: sorted,
     effects: effects ? [...effects] : undefined,
     annotations: isolateHistory.of("full"),
     userEvent: AGENT_USER_EVENT,
