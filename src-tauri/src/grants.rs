@@ -2,8 +2,10 @@
 //! grants are recorded only by Rust code acting on a user choice:
 //! - the Open / Save / Save As dialogs (`files::pick_open_path`, `files::pick_save_path`),
 //! - CLI and Finder opens ([`Grants::grant_launch`], from `lib.rs`),
-//! - later: restoring a recovered document's original path (#11) and MCP `open_file` consent (#9),
-//!   both via [`Grants::grant`] (read + write, exact canonical path, app-session lifetime).
+//! - the user choosing Recover for a crash snapshot ([`Grants::grant_recovered`], #11: the
+//!   snapshot's path, which had a grant when it was committed — `recovery::recovery_commit`),
+//! - later: MCP `open_file` consent (#9), via [`Grants::grant`] (read + write, exact canonical
+//!   path, app-session lifetime).
 //!
 //! Keys are canonical paths and every check re-canonicalizes the requested path, so a symlink
 //! retargeted after its grant resolves to a different (ungranted) file. [`Checked`] carries the
@@ -15,8 +17,8 @@
 //! own lookup used only by the image loader (after containment and symlink checks); [`Grants::check`]
 //! must never consult it, so a folder approval never lets `read_file` read files in that folder.
 //!
-//! #11 seam: recovery storage in the app-support dir needs a narrow rule (that one folder, the
-//! recovery file names #11 defines) checked alongside the file map; not added until #11 exists.
+//! Recovery snapshots (#11) don't go through this table: `recovery.rs` only ever touches
+//! `<app_data_dir>/recovery/<document id>.json`, with the id restricted to a file-name-safe token.
 
 use std::collections::HashMap;
 use std::fs;
@@ -80,6 +82,25 @@ impl Grants {
     /// Grant read + write on the file at `path`; returns its canonical form (the document path).
     pub fn grant(&self, path: &Path) -> io::Result<PathBuf> {
         self.insert(path, Access::READ_WRITE)
+    }
+
+    /// Whether `path` is a key of the table exactly as given (the document's canonical path): no
+    /// resolution, so no I/O and no failure for a document whose folder moved.
+    pub fn is_granted(&self, path: &Path) -> bool {
+        self.table().files.contains_key(path)
+    }
+
+    /// Grant a recovered document's path (#11) and return its document path: canonical, or as
+    /// given if it can't be resolved now (folder moved) — then that spelling is granted, so a save
+    /// reports the real error ("may have been moved") and works again if the folder comes back.
+    pub fn grant_recovered(&self, path: &str) -> String {
+        match self.grant(Path::new(path)) {
+            Ok(p) => p.to_string_lossy().into_owned(),
+            Err(_) => {
+                self.table().files.insert(PathBuf::from(path), Access::READ_WRITE);
+                path.to_owned()
+            }
+        }
     }
 
     /// Test hook: key `path` exactly as given (as a grant made before the file existed would).

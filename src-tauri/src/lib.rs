@@ -2,6 +2,7 @@ mod files;
 mod grants;
 mod menu;
 mod prompt;
+mod recovery;
 mod terminate;
 
 use std::sync::Mutex;
@@ -78,6 +79,9 @@ commands![
     files::pick_open_path,
     files::pick_save_path,
     prompt::ask_external_change,
+    recovery::recovery_commit,
+    recovery::recovery_discard,
+    recovery::take_recovery,
     take_initial_file,
     quit_app,
     quit_cancelled,
@@ -123,6 +127,7 @@ pub fn run() {
         .expect("error while building Shrike");
 
     app.manage(NativeHandle(Box::new(terminate::AppNative::new(app.handle().clone()))));
+    app.manage(recovery::store_for(app.handle()));
     #[cfg(target_os = "macos")]
     {
         let handle = app.handle().clone();
@@ -233,7 +238,7 @@ mod tests {
     fn commands_are_routed_through_handlers() {
         let app = || manage_state(mock_builder(), None, Grants::default(), Instant::now());
         // Missing arguments fail in argument parsing, after routing and before any I/O or panel.
-        for cmd in ["read_file", "write_file", "pick_save_path", "ask_external_change"] {
+        for cmd in ["read_file", "write_file", "pick_save_path", "ask_external_change", "recovery_commit", "recovery_discard"] {
             let err = ipc_test::invoke(app(), cmd, serde_json::json!({})).unwrap_err().to_string();
             assert!(err.contains("missing required key"), "{cmd}: {err}");
         }
@@ -254,6 +259,22 @@ mod tests {
         assert!(app.try_state::<TerminateGuard>().is_some());
         assert!(app.try_state::<Started>().is_some());
         assert_eq!(app.state::<InitialFile>().0.lock().unwrap().as_deref(), Some("/a.md"));
+    }
+
+    #[test]
+    fn recovery_store_lives_in_the_app_support_dir() {
+        let app = mock_builder().build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+        app.manage(recovery::store_for(app.handle()));
+        let ipc = ipc_test::invoke(
+            mock_builder().manage(Grants::default()).manage(recovery::Store::new(None)),
+            "recovery_discard",
+            serde_json::json!({ "id": "x", "highWater": 0 }),
+        );
+        assert!(ipc.unwrap_err().to_string().contains("unavailable"));
+        assert_eq!(
+            recovery::store_dir(&app.state::<recovery::Store>()),
+            Some(app.path().app_data_dir().unwrap().join("recovery")).as_deref()
+        );
     }
 
     /// App with the quit state, a fake native side, and (if `pending`) terminate request 1 waiting.

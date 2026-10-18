@@ -11,6 +11,9 @@ const probe = vi.hoisted(() => ({
   /** Boot order of listen() and invoke() calls. */
   log: [] as string[],
   closeAndQuit: vi.fn(async (_exit: () => Promise<void>) => false),
+  recover: vi.fn(async () => (probe.log.push("recover"), false)),
+  /** The controller's constructor arguments after `host`. */
+  args: [] as unknown[],
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: probe.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({
@@ -23,7 +26,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
     setTitle: vi.fn(async () => {}),
-    show: vi.fn(async () => {}),
+    show: vi.fn(async () => void probe.log.push("show")),
     onCloseRequested: vi.fn(async () => () => {}),
   }),
 }));
@@ -33,7 +36,9 @@ vi.mock("./editor", () => ({ setEditableEffect: { of: vi.fn() }, toggleModeEffec
 vi.mock("./controller", () => ({
   DocumentController: class {
     closeAndQuit = probe.closeAndQuit;
-    constructor(host: Host) { probe.host = host; }
+    recover = probe.recover;
+    persisted = () => ({ id: "d", revision: 0, generation: 0 });
+    constructor(host: Host, ...args: unknown[]) { probe.host = host; probe.args = args; }
   },
 }));
 
@@ -95,4 +100,28 @@ test("quit_guard_ready is sent only after the quit-request listener is installed
   const ready = probe.log.indexOf("invoke quit_guard_ready");
   expect(ready).toBeGreaterThan(probe.log.indexOf("listen quit-request"));
   expect(probe.log.indexOf("listen quit-request")).toBeGreaterThanOrEqual(0);
+});
+
+test("recovery is queued before any listener (first in the action queue); its prompt waits for the window", async () => {
+  expect(probe.log.indexOf("recover")).toBeGreaterThanOrEqual(0);
+  expect(probe.log.indexOf("recover")).toBeLessThan(probe.log.findIndex((l) => l.startsWith("listen")));
+  // takeRecovery resolves only after show(): the window was shown during boot, so it goes through.
+  expect(probe.log).toContain("show");
+  probe.invoke.mockResolvedValueOnce({ id: "x" });
+  await expect(probe.host!.takeRecovery()).resolves.toEqual({ id: "x" });
+  expect(probe.invoke).toHaveBeenLastCalledWith("take_recovery");
+});
+
+test("the controller gets the Rust recovery store, and doc changes schedule a snapshot", async () => {
+  const [, onChanged, store] = probe.args as [unknown, () => void, { commit: Function; discard: Function }];
+  probe.invoke.mockClear();
+  await store.discard("id", 3);
+  expect(probe.invoke).toHaveBeenLastCalledWith("recovery_discard", { id: "id", highWater: 3 });
+  vi.useFakeTimers();
+  try {
+    onChanged();
+    expect(probe.invoke).toHaveBeenCalledTimes(1); // nothing on the keystroke path
+  } finally {
+    vi.useRealTimers();
+  }
 });

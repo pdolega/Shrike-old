@@ -1,5 +1,5 @@
 import { expect, test, vi } from "vitest";
-import { fileHost, type Invoke } from "./host";
+import { fileHost, recoveryStore, type Invoke } from "./host";
 
 function setup() {
   const backend = vi.fn<(cmd: string, args?: Record<string, unknown>) => Promise<unknown>>();
@@ -54,4 +54,18 @@ test("pickSavePath forwards the suggestion and returns pick_save_path's result",
   await expect(host.pickSavePath("/d/a.md")).resolves.toBeNull();
   backend.mockRejectedValueOnce("Save dialog failed");
   await expect(host.pickSavePath("/d/a.md")).rejects.toBe("Save dialog failed");
+});
+
+test("recoveryStore forwards to recovery_commit / recovery_discard and passes results and errors through", async () => {
+  const backend = vi.fn<(cmd: string, args?: Record<string, unknown>) => Promise<unknown>>();
+  const store = recoveryStore(backend as unknown as Invoke);
+  const snapshot = { id: "i", revision: 1, generation: 2, text: "t", format: { bom: false, eol: "\n" as const, mixed: false }, path: null, baseline: null, extra: null };
+  backend.mockResolvedValueOnce("stale");
+  await expect(store.commit(snapshot)).resolves.toBe("stale");
+  expect(backend).toHaveBeenLastCalledWith("recovery_commit", { snapshot });
+  backend.mockResolvedValueOnce(undefined);
+  await store.discard("i", 2);
+  expect(backend).toHaveBeenLastCalledWith("recovery_discard", { id: "i", highWater: 2 });
+  backend.mockRejectedValueOnce("io");
+  await expect(store.discard("i", 2)).rejects.toBe("io");
 });

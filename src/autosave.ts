@@ -1,0 +1,57 @@
+import type { Persisted } from "./bridge";
+import type { Recovery, Snapshot } from "./controller";
+
+/** recovery.rs: `stale` = dropped (at or below the id's high-water or the snapshot on disk). */
+export type Committed = "written" | "stale";
+
+export interface SnapshotStore extends Recovery {
+  commit(snapshot: Snapshot): Promise<Committed>;
+}
+
+export interface Snapshotted {
+  isDirty(): boolean;
+  persisted(): Persisted;
+  snapshot(): Snapshot;
+}
+
+/** Leaves room for a slow write within the 5 s promise. */
+export const SNAPSHOT_INTERVAL_MS = 2000;
+
+/** Snapshots the dirty document for crash recovery (#11), at most `interval` after a change. */
+export class Autosave {
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private chain: Promise<void> = Promise.resolve();
+
+  constructor(
+    private store: SnapshotStore,
+    private doc: Snapshotted,
+    private interval = SNAPSHOT_INTERVAL_MS,
+  ) {}
+
+  /** After every persisted change, on the keystroke path: no IPC, no state read. Throttle, not
+   *  debounce: a pending timer is never pushed back, so continuous typing still snapshots. */
+  changed = (): void => {
+    this.timer ??= setTimeout(this.fire, this.interval);
+  };
+
+  /** Ticks run one at a time; each reads the state when it starts. */
+  private fire = (): void => {
+    this.timer = undefined;
+    this.chain = this.chain.then(() => this.tick()).catch((e) => console.error("Shrike: recovery snapshot failed", e));
+  };
+
+  /** Dirty: commit a snapshot. Clean again (undo back to the saved text): drop it. */
+  private async tick(): Promise<void> {
+    if (this.doc.isDirty()) {
+      await this.store.commit(this.doc.snapshot());
+    } else {
+      const { id, generation } = this.doc.persisted();
+      await this.store.discard(id, generation);
+    }
+  }
+
+  /** Settles once every tick fired so far is done (tests). */
+  idle(): Promise<void> {
+    return this.chain;
+  }
+}
