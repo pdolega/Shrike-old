@@ -7,14 +7,14 @@ import type { Host } from "./controller";
 const probe = vi.hoisted(() => ({
   invoke: vi.fn(),
   host: undefined as Host | undefined,
-  listeners: {} as Record<string, (e: { payload: string }) => void>,
+  listeners: {} as Record<string, (e: { payload: unknown }) => void>,
   /** Boot order of listen() and invoke() calls. */
   log: [] as string[],
   closeAndQuit: vi.fn(async (_exit: () => Promise<void>) => false),
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: probe.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn(async (name: string, cb: (e: { payload: string }) => void) => {
+  listen: vi.fn(async (name: string, cb: (e: { payload: unknown }) => void) => {
     probe.listeners[name] = cb;
     probe.log.push(`listen ${name}`);
     return () => {};
@@ -75,7 +75,7 @@ test("menu quit runs the guard; cancel replies quit_cancelled, approval invokes 
 test("quit-request (Dock/logout/AppleScript) runs the guard and answers with its id", async () => {
   probe.invoke.mockClear();
   probe.closeAndQuit.mockResolvedValueOnce(false);
-  probe.listeners["quit-request"]({ payload: 4 as unknown as string });
+  probe.listeners["quit-request"]({ payload: 4 });
   await vi.waitFor(() => expect(probe.invoke).toHaveBeenLastCalledWith("quit_cancelled", { request: 4 }));
 });
 
