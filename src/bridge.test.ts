@@ -188,7 +188,8 @@ describe("applyChanges", () => {
 
   test.each<[string, Change[]]>([
     ["overlapping", [{ from: 0, to: 2, insert: "X" }, { from: 1, to: 3, insert: "Y" }]],
-    ["descending", [{ from: 2, to: 3, insert: "X" }, { from: 0, to: 1, insert: "Y" }]],
+    ["overlapping, given in reverse", [{ from: 1, to: 3, insert: "Y" }, { from: 0, to: 2, insert: "X" }]],
+    ["insert inside a later-listed replacement", [{ from: 2, to: 2, insert: "Y" }, { from: 1, to: 3, insert: "X" }]],
     ["insert inside a replaced range", [{ from: 0, to: 2, insert: "X" }, { from: 1, to: 1, insert: "Y" }]],
   ])("overlapping_edits: %s → rejected, nothing changed", (_name, changes) => {
     const { target, type, getState } = setup();
@@ -257,6 +258,25 @@ describe("applyChanges", () => {
     expect(text()).toBe("Xabc");
   });
 
+  test("busy until every queued action settles: second prompt still open after the first is cancelled", async () => {
+    const answers: Array<(c: SaveChoice) => void> = [];
+    const { c, target, type, getState } = setup({}, () => new Promise((res) => answers.push(res)));
+    type("abc");
+    const first = c.newDocument();
+    const second = c.newDocument();
+    await vi.waitFor(() => expect(answers).toHaveLength(1));
+    answers[0]("cancel");
+    await first;
+    await vi.waitFor(() => expect(answers).toHaveLength(2));
+    expect(c.isBusy()).toBe(true);
+    const before = getState();
+    expect(agentEdit(target, [{ from: 0, to: 0, insert: "X" }])).toMatchObject({ ok: false, code: "busy" });
+    expect(getState()).toBe(before);
+    answers[1]("cancel");
+    await second;
+    expect(c.isBusy()).toBe(false);
+  });
+
   test("closing is reported before busy", async () => {
     const { c, target, type, getState } = setup();
     type("abc");
@@ -264,6 +284,53 @@ describe("applyChanges", () => {
     await vi.waitFor(() => expect(getState().readOnly).toBe(true));
     expect(c.isBusy()).toBe(true);
     expect(agentEdit(target, [{ from: 0, to: 0, insert: "X" }])).toMatchObject({ ok: false, code: "closing" });
+  });
+
+  test("non-overlapping changes in any order apply in place", () => {
+    const { target, type, text } = setup();
+    type("abc");
+    expect(agentEdit(target, [{ from: 2, to: 3, insert: "C" }, { from: 0, to: 1, insert: "A" }]).ok).toBe(true);
+    expect(text()).toBe("AbC");
+  });
+
+  test("unsorted input: equal insertion points keep input order, touching is fine", () => {
+    const { target, type, text } = setup();
+    type("abc");
+    const r = agentEdit(target, [
+      { from: 3, to: 3, insert: "!" },
+      { from: 1, to: 1, insert: "1" },
+      { from: 1, to: 3, insert: "BC" },
+      { from: 1, to: 1, insert: "2" },
+      { from: 0, to: 1, insert: "A" },
+    ]);
+    expect(r.ok).toBe(true);
+    expect(text()).toBe("A12BC!");
+  });
+
+  test("no-op (empty inserts only, no effects) → ok, same revision, no dispatch, history not split", () => {
+    const { target, type, run, text, getState } = setup();
+    type("ab");
+    const before = getState();
+    const { revision } = getIdentity(before);
+    expect(agentEdit(target, [{ from: 1, to: 1, insert: "" }, { from: 2, to: 2, insert: "" }])).toEqual({ ok: true, revision });
+    expect(getState()).toBe(before);
+    type("c");
+    run(undo);
+    expect(text()).toBe("");
+  });
+
+  test("no-op text change with effects still dispatches the effects", () => {
+    const mark = StateEffect.define<number>();
+    const seen: number[] = [];
+    const probe = StateField.define<null>({
+      create: () => null,
+      update: (v, tr) => (tr.effects.forEach((e) => e.is(mark) && seen.push(e.value as number)), v),
+    });
+    const { target, type } = setup();
+    type("ab");
+    target.dispatch({ effects: StateEffect.appendConfig.of(probe) });
+    expect(agentEdit(target, [{ from: 1, to: 1, insert: "" }], [mark.of(3)]).ok).toBe(true);
+    expect(seen).toEqual([3]);
   });
 
   test("touching ranges and equal insertion points are fine (input order kept)", () => {
