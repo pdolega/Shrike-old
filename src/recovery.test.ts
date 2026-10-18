@@ -38,6 +38,8 @@ class Store implements SnapshotStore {
   hold?: () => Promise<void>;
   holdDiscard?: () => Promise<void>;
   results: Committed[] = [];
+  /** Ownership itself is recovery.rs's (tested there); here: when the controller claims it. */
+  adopt = vi.fn(async (_id: string, _generation: number) => {});
   constructor(private disk: Disk) {}
 
   async commit(s: Snapshot): Promise<Committed> {
@@ -116,7 +118,11 @@ function launch(disk: Disk, opts: Opts = {}) {
     dispatch: (spec: TransactionSpec) => dispatch(spec),
     setEditable: () => {},
   };
-  const recovery = { discard: (id: string, hw: number) => store.discard(id, hw), flush: () => autosave.flush() };
+  const recovery = {
+    discard: (id: string, hw: number) => store.discard(id, hw),
+    flush: () => autosave.flush(),
+    adopt: (id: string, generation: number) => store.adopt(id, generation),
+  };
   const c = new DocumentController(host, editor, () => autosave.changed(), recovery);
   const autosave = new Autosave(store, c);
   /** What an EditorView does: apply, then run the state's real update listeners (editor.ts),
@@ -824,4 +830,64 @@ test("a second instance (store unavailable) logs once and keeps typing snapshots
     expect(warn).toHaveBeenCalledOnce();
     expect(disk.snapshots.size).toBe(0);
   } finally { warn.mockRestore(); }
+});
+
+describe("adoption (verification V-01)", () => {
+  test("Cancel after Recover keeps typed Untitled before its first snapshot; nothing adopted", async () => {
+    const disk = new Disk();
+    const prior = launch(disk);
+    prior.type("crashed work");
+    await prior.tick();
+    const next = launch(disk, { choice: "cancel" });
+    vi.mocked(next.host.takeRecovery).mockImplementationOnce(async () => {
+      const offered = next.store.newest();
+      next.type("typed before recovery prompt");
+      return offered;
+    });
+    expect(await next.c.recover()).toBe(false);
+    expect(next.text()).toBe("typed before recovery prompt");
+    expect(next.c.isDirty()).toBe(true);
+    expect(next.host.askSaveChanges).toHaveBeenCalledOnce();
+    expect(next.store.adopt).not.toHaveBeenCalled();
+    expect(onDisk(disk)).toEqual(["crashed work"]);
+  });
+
+  test("Recover accepted: adopted with its id and generation, after the guard and the load", async () => {
+    const disk = new Disk();
+    const prior = launch(disk);
+    prior.type("crashed work");
+    await prior.tick();
+    const lost = getPersisted(prior.getState());
+    const next = launch(disk, { choice: "discard" });
+    vi.mocked(next.host.takeRecovery).mockImplementationOnce(async () => {
+      const offered = next.store.newest();
+      next.type("typed, then Don't Save");
+      return offered;
+    });
+    let seen: [number, string] | undefined;
+    next.store.adopt.mockImplementationOnce(async () => {
+      seen = [vi.mocked(next.host.askSaveChanges).mock.calls.length, next.text()];
+    });
+    expect(await next.c.recover()).toBe(true);
+    expect(next.store.adopt).toHaveBeenCalledExactlyOnceWith(lost.id, lost.generation);
+    expect(seen).toEqual([1, "crashed work"]); // after the guard, after the load
+  });
+
+  test("declined recovery adopts nothing; a failing adopt is logged and recovery still stands", async () => {
+    const disk = new Disk();
+    const prior = launch(disk);
+    prior.type("crashed work");
+    await prior.tick();
+    const declined = launch(disk, { recover: false });
+    await declined.c.recover();
+    expect(declined.store.adopt).not.toHaveBeenCalled();
+    const next = launch(disk);
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    next.store.adopt.mockRejectedValueOnce("io");
+    try {
+      expect(await next.c.recover()).toBe(true);
+      expect(next.text()).toBe("crashed work");
+      expect(err).toHaveBeenCalled();
+    } finally { err.mockRestore(); }
+  });
 });

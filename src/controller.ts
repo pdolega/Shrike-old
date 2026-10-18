@@ -35,6 +35,8 @@ export interface Recovery {
   discard(id: string, highWater: number): Promise<void>;
   /** Snapshot (or, if clean, drop) the current state now, after any snapshot in progress. */
   flush?(): Promise<void>;
+  /** The recovered snapshot `id` is now the open document (its guard passed, it loaded). */
+  adopt?(id: string, generation: number): Promise<void>;
 }
 
 export interface Host {
@@ -178,6 +180,12 @@ export class DocumentController {
     // #13: install `s.extra` here instead of reading the sidecar from disk.
     this.load(s.text, s.format, s.path, s.baseline, { id: s.id, revision: s.revision, generation: s.generation }, true);
     if (old.id !== s.id) await this.release(old.id, old.generation);
+    // Only now (not when Recover was clicked): a cancelled guard leaves the snapshot unclaimed.
+    try {
+      await this.recovery?.adopt?.(s.id, s.generation);
+    } catch (e) {
+      console.error("Shrike: could not record the recovered document", e);
+    }
     return true;
   }, false);
 
