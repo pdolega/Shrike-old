@@ -1,12 +1,8 @@
 import type { Invoke } from "./host";
 
-/** The quit action (⌘Q, close button, and Dock/logout/AppleScript quit, which Rust's
- *  `applicationShouldTerminate:` sends as a `quit-request` with an id). Runs the save guard and
- *  always tells Rust the outcome: `quit_app` once approved (which answers any waiting request),
- *  `quit_cancelled` on Cancel, a failed save or an error, with the terminate request it answers
- *  (null if none), so a waiting request is always answered and a late cancel can't answer a newer
- *  one. Quits requested while one
- *  is running join it instead of stacking a second prompt. */
+/** The quit action: ⌘Q / close button (no id) or a Dock/logout/AppleScript `quit-request` id.
+ *  Runs the save guard, then always tells Rust: `quit_app` once approved, else `quit_cancelled`
+ *  with the joined request id (or null). Quits while one runs join it instead of stacking. */
 export function quitter(
   closeAndQuit: (exit: () => Promise<void>) => Promise<boolean>,
   invoke: Invoke,

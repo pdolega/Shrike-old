@@ -3,7 +3,6 @@ mod grants;
 mod menu;
 mod terminate;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 use tauri::ipc::Invoke;
@@ -14,8 +13,6 @@ use terminate::{NativeHandle, TerminateGuard};
 
 /// File passed on the command line or via Finder before the frontend was ready.
 struct InitialFile(Mutex<Option<String>>);
-/// Set once the frontend has approved quitting, so ExitRequested lets it through.
-struct Quitting(AtomicBool);
 struct Started(Instant);
 
 #[tauri::command]
@@ -26,8 +23,7 @@ fn take_initial_file(state: tauri::State<InitialFile>) -> Option<String> {
 /// The frontend approved quitting. A waiting Dock/logout/AppleScript terminate request gets its
 /// YES reply (AppKit then terminates); otherwise exit.
 #[tauri::command]
-fn quit_app(quitting: tauri::State<Quitting>, guard: tauri::State<TerminateGuard>, native: tauri::State<NativeHandle>) {
-    quitting.0.store(true, Ordering::SeqCst);
+fn quit_app(guard: tauri::State<TerminateGuard>, native: tauri::State<NativeHandle>) {
     guard.approve(&*native.0);
 }
 
@@ -95,7 +91,6 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(InitialFile(Mutex::new(initial)))
         .manage(grants)
-        .manage(Quitting(AtomicBool::new(false)))
         .manage(TerminateGuard::default())
         .manage(Started(started))
         .menu(menu::build)
@@ -125,7 +120,7 @@ pub fn run() {
         // unsaved-changes guard, which calls quit_app when it's safe. (Dock → Quit, logout and
         // AppleScript quit don't reach here; they go through terminate::macos.)
         RunEvent::ExitRequested { code: None, api, .. }
-            if !app.state::<Quitting>().0.load(Ordering::SeqCst) && !app.webview_windows().is_empty() =>
+            if !app.state::<TerminateGuard>().approved() && !app.webview_windows().is_empty() =>
         {
             api.prevent_exit();
             let _ = app.emit("menu", "quit");
@@ -249,7 +244,6 @@ mod tests {
             assert_eq!(guard.should_terminate(true, &fake), terminate::Decision::Later);
         }
         let builder = mock_builder()
-            .manage(Quitting(AtomicBool::new(false)))
             .manage(guard.clone())
             .manage(NativeHandle(Box::new(fake.clone())));
         (builder, fake, guard)
@@ -261,6 +255,7 @@ mod tests {
         let (b, fake, guard) = quit_app_state(true);
         ipc_test::invoke(b, "quit_app", serde_json::json!({})).unwrap();
         assert_eq!(fake.calls(), ["ask 1", "reply true"]);
+        assert!(guard.approved(), "ExitRequested lets the exit through");
         assert_eq!(guard.should_terminate(true, &fake), terminate::Decision::Now);
         // Cancelled: NO reply.
         let (b, fake, _) = quit_app_state(true);
@@ -283,16 +278,13 @@ mod tests {
 
     #[test]
     fn terminate_hook_defers_with_a_window_and_terminates_now_without() {
-        use tauri::Listener;
         let app = mock_builder()
             .manage(TerminateGuard::default())
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
         app.manage(NativeHandle(Box::new(terminate::AppNative::new(app.handle().clone()))));
         app.state::<TerminateGuard>().set_ready();
-        let emitted = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let seen = emitted.clone();
-        app.listen("quit-request", move |e| seen.lock().unwrap().push(e.payload().to_owned()));
+        let emitted = terminate::tests::record(&app, "quit-request");
         assert_eq!(should_terminate(app.handle()), terminate::Decision::Now, "no window");
         assert!(emitted.lock().unwrap().is_empty());
         tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();

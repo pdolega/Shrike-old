@@ -3,22 +3,17 @@ import type { Invoke } from "./host";
 import { quitter } from "./quit";
 
 function setup(guard: (exit: () => Promise<void>) => Promise<boolean>) {
-  const calls: [string, unknown][] = [];
-  const invoke = vi.fn(async (cmd: string, args?: unknown) => void calls.push([cmd, args])) as unknown as Invoke;
+  const invoke = vi.fn<(cmd: string, args?: Record<string, unknown>) => Promise<unknown>>(async () => undefined);
   const closeAndQuit = vi.fn(guard);
-  return { quit: quitter(closeAndQuit, invoke), closeAndQuit, calls };
+  return { quit: quitter(closeAndQuit, invoke as unknown as Invoke), closeAndQuit, calls: invoke.mock.calls };
 }
 
-test("approved → quit_app only (no request: ⌘Q / close button)", async () => {
-  const { quit, calls } = setup(async (exit) => (await exit(), true));
-  await quit();
-  expect(calls).toEqual([["quit_app", undefined]]);
-});
-
-test("approved terminate request → quit_app (Rust answers whatever request waits)", async () => {
-  const { quit, calls } = setup(async (exit) => (await exit(), true));
-  await quit(7);
-  expect(calls).toEqual([["quit_app", undefined]]);
+test("approved → quit_app only, with or without a terminate request (Rust answers whatever waits)", async () => {
+  for (const request of [undefined, 7]) {
+    const { quit, calls } = setup(async (exit) => (await exit(), true));
+    await quit(request);
+    expect(calls).toEqual([["quit_app"]]);
+  }
 });
 
 test("cancelled or failed save (guard resolves false) → quit_cancelled with the id", async () => {
@@ -64,5 +59,5 @@ test("request joining an approved run → quit_app only, never quit_cancelled", 
   void quit(9);
   approve();
   await first;
-  expect(calls).toEqual([["quit_app", undefined]]);
+  expect(calls).toEqual([["quit_app"]]);
 });

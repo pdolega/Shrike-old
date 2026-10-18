@@ -102,6 +102,11 @@ impl TerminateGuard {
         native.reply(false);
     }
 
+    /// Quitting was approved (`quit_app`).
+    pub fn approved(&self) -> bool {
+        self.0.lock().unwrap().approved
+    }
+
     /// `quit_guard_ready`: the frontend's listener is installed.
     pub fn set_ready(&self) {
         self.0.lock().unwrap().ready = true;
@@ -117,7 +122,6 @@ impl TerminateGuard {
             native.reply(true);
         }
     }
-
 }
 
 /// Set while AppKit waits for `replyToApplicationShouldTerminate:`; the pump runs until the reply.
@@ -137,9 +141,9 @@ impl ReplyLatch {
     }
 
     /// Releases the pump, then sends the reply.
-    pub fn reply(&self, approved: bool, send: impl FnOnce(bool)) {
+    pub fn reply(&self, send: impl FnOnce()) {
         self.0.store(false, Ordering::SeqCst);
-        send(approved);
+        send();
     }
 
     /// Runs `step` (one pass of the default run-loop mode) until [`ReplyLatch::reply`].
@@ -210,7 +214,7 @@ pub mod macos {
     /// `replyToApplicationShouldTerminate:` on the main thread.
     pub fn reply<R: Runtime>(app: &AppHandle<R>, approved: bool) {
         fn now(mtm: MainThreadMarker, approved: bool) {
-            LATCH.reply(approved, |a| NSApplication::sharedApplication(mtm).replyToApplicationShouldTerminate(a));
+            LATCH.reply(|| NSApplication::sharedApplication(mtm).replyToApplicationShouldTerminate(approved));
         }
         match MainThreadMarker::new() {
             Some(mtm) => now(mtm, approved),
@@ -290,18 +294,30 @@ pub(crate) mod tests {
         pub fn calls(&self) -> Vec<String> {
             self.0.lock().unwrap().clone()
         }
+        fn log(&self, call: impl Into<String>) {
+            self.0.lock().unwrap().push(call.into());
+        }
     }
 
     impl Native for Fake {
         fn ask_guard(&self, request: u64) {
-            self.0.lock().unwrap().push(format!("ask {request}"));
+            self.log(format!("ask {request}"));
         }
         fn reply(&self, approved: bool) {
-            self.0.lock().unwrap().push(format!("reply {approved}"));
+            self.log(format!("reply {approved}"));
         }
         fn exit(&self) {
-            self.0.lock().unwrap().push("exit".into());
+            self.log("exit");
         }
+    }
+
+    /// Payloads of every `event` emitted on `app`.
+    pub fn record<R: tauri::Runtime>(app: &tauri::App<R>, event: &str) -> Arc<Mutex<Vec<String>>> {
+        use tauri::Listener;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        app.listen(event, move |e| log.lock().unwrap().push(e.payload().to_owned()));
+        seen
     }
 
     fn ready() -> (TerminateGuard, Fake) {
@@ -316,8 +332,9 @@ pub(crate) mod tests {
         assert_eq!(g.should_terminate(false, &n), Decision::Now);
         let not_ready = TerminateGuard::default();
         assert_eq!(not_ready.should_terminate(true, &n), Decision::Now);
+        g.cancel(None, &n); // nothing pending: no-op
         assert!(n.calls().is_empty());
-        g.approve(&n); // ⌘Q approved, nothing waiting → exit; a request racing the exit terminates
+        g.approve(&n); // ⌘Q / close button: nothing waiting → exit; a request racing the exit terminates
         assert_eq!(g.should_terminate(true, &n), Decision::Now);
         assert_eq!(n.calls(), ["exit"]);
     }
@@ -327,7 +344,7 @@ pub(crate) mod tests {
         let (g, n) = ready();
         assert_eq!(g.should_terminate(true, &n), Decision::Later);
         assert_eq!(n.calls(), ["ask 1"], "no reply before the guard finishes");
-        g.approve(&n);
+        g.approve(&n); // e.g. ⌘Q approved while a Dock quit arrived: still YES, no app.exit
         assert_eq!(n.calls(), ["ask 1", "reply true"], "approval replies YES and does not exit directly");
         g.cancel(Some(1), &n);
         assert_eq!(n.calls(), ["ask 1", "reply true"], "answered request: no second reply");
@@ -336,24 +353,6 @@ pub(crate) mod tests {
         g.should_terminate(true, &n);
         g.cancel(Some(1), &n);
         assert_eq!(n.calls(), ["ask 1", "reply false"]);
-    }
-
-    #[test]
-    fn approval_with_nothing_waiting_exits_directly() {
-        let (g, n) = ready();
-        g.cancel(None, &n);
-        assert!(n.calls().is_empty(), "cancel with nothing pending is a no-op");
-        g.approve(&n); // ⌘Q / close button
-        assert_eq!(n.calls(), ["exit"]);
-    }
-
-    #[test]
-    fn approval_from_another_run_answers_the_waiting_request() {
-        // ⌘Q approved (quit_app in flight) while a Dock quit arrived: it gets YES, no app.exit.
-        let (g, n) = ready();
-        g.should_terminate(true, &n);
-        g.approve(&n);
-        assert_eq!(n.calls(), ["ask 1", "reply true"]);
     }
 
     #[test]
@@ -406,12 +405,12 @@ pub(crate) mod tests {
             steps += 1;
             assert!(steps <= 3, "pump kept running after the reply");
             if steps == 3 {
-                latch.reply(false, |a| sent.push(a));
+                latch.reply(|| sent.push(false));
             }
         });
         assert_eq!((steps, sent, latch.waiting()), (3, vec![false], false));
         latch.arm();
-        latch.reply(true, |_| assert!(!latch.waiting(), "released before the reply is sent"));
+        latch.reply(|| assert!(!latch.waiting(), "released before the reply is sent"));
     }
 
     #[test]
@@ -436,11 +435,8 @@ pub(crate) mod tests {
 
     #[test]
     fn app_native_emits_the_pending_request_id_and_that_id_answers_it() {
-        use tauri::Listener;
         let app = tauri::test::mock_app();
-        let emitted = Arc::new(Mutex::new(Vec::new()));
-        let seen = emitted.clone();
-        app.listen("quit-request", move |e| seen.lock().unwrap().push(e.payload().to_owned()));
+        let emitted = record(&app, "quit-request");
         let native = AppNative { app: app.handle().clone(), send_reply: |_, a| CANCEL_SENT.lock().unwrap().push(a) };
         let g = TerminateGuard::default();
         g.set_ready();
