@@ -82,6 +82,12 @@ impl Grants {
         self.insert(path, Access::READ_WRITE)
     }
 
+    /// Test hook: key `path` exactly as given (as a grant made before the file existed would).
+    #[cfg(test)]
+    fn files_insert_raw(&self, path: &Path) {
+        self.table().files.insert(path.to_path_buf(), Access::READ_WRITE);
+    }
+
     fn insert(&self, path: &Path, access: Access) -> io::Result<PathBuf> {
         let canon = resolve(path)?;
         let mut t = self.table();
@@ -111,7 +117,19 @@ impl Grants {
         let denied = || format!("Shrike has no access to {}. Open it with File → Open.", path.display());
         let canon = match resolve(path) {
             Ok(c) => c,
-            Err(_) => return Err(self.table().launch_errors.get(path).cloned().unwrap_or_else(denied)),
+            Err(e) => {
+                let t = self.table();
+                if let Some(msg) = t.launch_errors.get(path) {
+                    return Err(msg.clone());
+                }
+                // A granted document whose folder moved: the real error (no oracle, it's granted).
+                if t.files.contains_key(path) {
+                    let verb = if op == Op::Write { "save" } else { "read" };
+                    let shown = path.display();
+                    return Err(format!("Could not {verb} {shown}: {e}. It may have been moved or renamed."));
+                }
+                return Err(denied());
+            }
         };
         let id = match fs::symlink_metadata(&canon) {
             // realpath never ends in a symlink: one here was swapped in after resolving.
@@ -123,6 +141,23 @@ impl Grants {
             Some(a) if a.allows(op) => Ok(Checked { path: canon, id }),
             _ => Err(denied()),
         }
+    }
+
+    /// After writing `written` (file identity) at the granted canonical `path`: the document's new
+    /// path, `realpath(path)`. If that spelling differs from the key (e.g. the volume stored a
+    /// normalized name), grant it too with the same access — only if it is the file just written —
+    /// so the next save isn't locked out.
+    pub fn grant_written(&self, path: &Path, written: FileId) -> PathBuf {
+        let Ok(real) = fs::canonicalize(path) else { return path.to_path_buf() };
+        if real == path {
+            return real;
+        }
+        let same_file = fs::symlink_metadata(&real).is_ok_and(|m| (m.dev(), m.ino()) == written);
+        let mut t = self.table();
+        if let (true, Some(&access)) = (same_file, t.files.get(path)) {
+            t.files.entry(real.clone()).or_insert(access);
+        }
+        real
     }
 
     /// Where the Save panel starts and what it suggests, from the webview's `suggested` path: only
@@ -352,5 +387,63 @@ mod tests {
         let g = Grants::default();
         g.grant(&doc).unwrap();
         assert_eq!(g.save_panel_start(&doc.to_string_lossy()), (Some(dir.clone()), Some("doc.md".into())));
+    }
+
+    #[test]
+    fn granted_document_whose_folder_moved_reports_moved_not_no_access() {
+        let (_d, dir) = dir();
+        fs::create_dir(dir.join("x")).unwrap();
+        let doc = dir.join("x/a.md");
+        fs::write(&doc, "x").unwrap();
+        let g = Grants::default();
+        g.grant(&doc).unwrap();
+        fs::rename(dir.join("x"), dir.join("y")).unwrap();
+        let err = write_granted(&g, &doc, "new").unwrap_err();
+        assert!(err.contains("Could not save") && err.contains("moved"), "{err}");
+        assert!(!err.contains("no access"), "{err}");
+        let err = read_granted(&g, &doc).unwrap_err();
+        assert!(err.contains("Could not read") && err.contains("moved"), "{err}");
+        // An ungranted path in a missing folder keeps the uniform denial.
+        assert!(g.check(&dir.join("x/b.md"), Op::Write).unwrap_err().contains("no access"));
+    }
+
+    /// NFD spelling of "café.md"; APFS stores and realpath-reports the name as first created.
+    const CAFE_NFD: &str = "cafe\u{301}.md";
+    const CAFE_NFC: &str = "caf\u{e9}.md";
+
+    #[test]
+    fn written_path_with_different_on_disk_spelling_stays_granted() {
+        let (_d, dir) = dir();
+        let key = dir.join(CAFE_NFD); // what the save panel / CLI handed us
+        let on_disk = dir.join(CAFE_NFC);
+        fs::write(&on_disk, "old").unwrap(); // volume holds the other spelling
+        let m = fs::metadata(&on_disk).unwrap();
+        let id = (m.dev(), m.ino());
+        if fs::canonicalize(&key).ok().as_deref() != Some(on_disk.as_path()) {
+            eprintln!("skipped: this volume doesn't normalize names");
+            return;
+        }
+        let g = Grants::default();
+        g.files_insert_raw(&key);
+        assert!(g.check(&on_disk, Op::Write).is_err()); // key spelling only, as after a new-file grant
+        assert_eq!(g.grant_written(&key, id), on_disk);
+        assert_eq!(g.check(&on_disk, Op::Write).unwrap().path, on_disk);
+    }
+
+    #[test]
+    fn written_alias_not_granted_for_a_different_file() {
+        let (_d, dir) = dir();
+        let key = dir.join(CAFE_NFD);
+        let on_disk = dir.join(CAFE_NFC);
+        fs::write(&on_disk, "secret").unwrap();
+        if fs::canonicalize(&key).ok().as_deref() != Some(on_disk.as_path()) {
+            eprintln!("skipped: this volume doesn't normalize names");
+            return;
+        }
+        let g = Grants::default();
+        g.files_insert_raw(&key);
+        let other = fs::metadata(dir.as_path()).unwrap();
+        g.grant_written(&key, (other.dev(), other.ino()));
+        assert!(g.check(&on_disk, Op::Read).is_err());
     }
 }

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, Runtime, Window};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 
-use crate::grants::{Checked, Grants, Op};
+use crate::grants::{Checked, FileId, Grants, Op};
 
 fn decode(bytes: Vec<u8>, path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8 text.", path.display()))
@@ -15,7 +15,8 @@ fn decode(bytes: Vec<u8>, path: &Path) -> Result<String, String> {
 /// Atomic write to exactly `target`, resolving nothing: unique temp file in its directory, fsync,
 /// rename over it, keeping its permissions. The rename replaces whatever directory entry is there
 /// (a symlink swapped in after the check is replaced, never followed). `shown` is for messages.
-fn write_at(target: &Path, contents: &str, shown: &Path) -> Result<(), String> {
+/// Returns the written file's identity.
+fn write_at(target: &Path, contents: &str, shown: &Path) -> Result<FileId, String> {
     let fail = |e: std::io::Error| format!("Could not save {}: {e}", shown.display());
     let existing = fs::symlink_metadata(target).ok();
     // Rename only needs a writable folder, so respect the file's own read-only bit explicitly.
@@ -36,8 +37,9 @@ fn write_at(target: &Path, contents: &str, shown: &Path) -> Result<(), String> {
         }
     };
     fs::set_permissions(tmp.path(), perms).map_err(fail)?;
+    let meta = tmp.as_file().metadata().map_err(fail)?;
     tmp.persist(target).map_err(|e| fail(e.error))?;
-    Ok(())
+    Ok((meta.dev(), meta.ino()))
 }
 
 /// Read the file the check saw: open without following a final symlink and require the same
@@ -62,7 +64,7 @@ pub fn read_checked(c: &Checked) -> Result<String, String> {
 
 /// Write the checked canonical path itself (no re-resolution), so a target swapped for a symlink
 /// after the check gets replaced and the symlink's (ungranted) target is never written.
-pub fn write_checked(c: &Checked, contents: &str) -> Result<(), String> {
+pub fn write_checked(c: &Checked, contents: &str) -> Result<FileId, String> {
     write_at(&c.path, contents, &c.path)
 }
 
@@ -75,8 +77,8 @@ pub fn read_granted(grants: &Grants, path: &Path) -> Result<String, String> {
 /// (saving onto a symlink yields its target).
 pub fn write_granted(grants: &Grants, path: &Path, contents: &str) -> Result<PathBuf, String> {
     let checked = grants.check(path, Op::Write)?;
-    write_checked(&checked, contents)?;
-    Ok(fs::canonicalize(&checked.path).unwrap_or(checked.path))
+    let written = write_checked(&checked, contents)?;
+    Ok(grants.grant_written(&checked.path, written))
 }
 
 #[tauri::command]
@@ -380,5 +382,32 @@ mod tests {
         let ok = invoke(granting(&link), "write_file", body).unwrap();
         assert_eq!(ok, real.to_string_lossy().as_ref());
         assert_eq!(fs::read_to_string(&real).unwrap(), "new");
+    }
+
+    #[test]
+    fn picked_existing_file_registers_read_and_write_access() {
+        let (_d, dir) = canon_dir();
+        let real = dir.join("real.md");
+        let link = dir.join("notes.md");
+        fs::write(&real, "old").unwrap();
+        symlink(&real, &link).unwrap();
+        let grants = Grants::default();
+        let picked = grant_picked(&grants, Some(FilePath::Path(link))).unwrap().unwrap();
+        assert_eq!(picked, real.to_string_lossy());
+        assert_eq!(read_granted(&grants, Path::new(&picked)).unwrap(), "old");
+        assert_eq!(write_granted(&grants, Path::new(&picked), "new").unwrap(), real);
+        assert_eq!(fs::read_to_string(&real).unwrap(), "new");
+    }
+
+    #[test]
+    fn picked_new_save_path_registers_write_access() {
+        let (_d, dir) = canon_dir();
+        let new = dir.join("new.md");
+        let grants = Grants::default();
+        let picked = grant_picked(&grants, Some(FilePath::Path(new.clone()))).unwrap().unwrap();
+        assert_eq!(picked, new.to_string_lossy());
+        assert!(!new.exists());
+        assert_eq!(write_granted(&grants, Path::new(&picked), "saved").unwrap(), new);
+        assert_eq!(read_granted(&grants, &new).unwrap(), "saved");
     }
 }
