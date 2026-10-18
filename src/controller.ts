@@ -54,9 +54,7 @@ export class DocumentController {
   private format: FileFormat = DEFAULT_FORMAT;
   private saved: Text;
   /** What the file at `path` was when we last read or wrote it; null for a new document. */
-  private baseline: { path: string; token: string } | null = null;
-  /** Highest revision issued under the current document id (#8): Reload continues past it. */
-  private highWater = 0;
+  private baseline: string | null = null;
   private lastTitle = "";
   private queue: Promise<unknown> = Promise.resolve();
   private closing = false;
@@ -142,9 +140,10 @@ export class DocumentController {
     return true;
   }, true);
 
-  /** Revisions issued so far under the current document id (#11 reads it for snapshots). */
+  /** Highest revision issued under the current document id (#11 reads it for snapshots): the
+   *  current one, since revisions only grow and Reload continues past it. */
   revisionHighWater(): number {
-    return Math.max(this.highWater, getIdentity(this.editor.getState()).revision);
+    return getIdentity(this.editor.getState()).revision;
   }
 
   /** New, Open and Reload: a fresh state, so a clean doc and no undo history. Without `identity`
@@ -154,10 +153,9 @@ export class DocumentController {
     const mode = getMode(this.editor.getState());
     this.editor.setState(createEditorState(text, mode, this.onDocChanged, identity));
     this.saved = this.editor.getState().doc;
-    this.highWater = getIdentity(this.editor.getState()).revision;
     this.format = format;
     this.path = path;
-    this.baseline = path && baseline !== null ? { path, token: baseline } : null;
+    this.baseline = baseline;
     this.refreshTitle();
   }
 
@@ -205,7 +203,7 @@ export class DocumentController {
   private async writeTo(path: string): Promise<boolean> {
     const state = this.editor.getState(); // snapshot: edits typed during the write stay dirty
     const contents = encode(state.doc.toString(), this.format);
-    let expected = this.baseline?.path === path ? this.baseline.token : null;
+    let expected = path === this.path ? this.baseline : null;
     for (;;) {
       let written: Written;
       try {
@@ -217,7 +215,7 @@ export class DocumentController {
       if (written.status === "saved") {
         this.saved = state.doc;
         this.path = written.path;
-        this.baseline = { path: written.path, token: written.baseline };
+        this.baseline = written.baseline;
         this.refreshTitle();
         return true;
       }

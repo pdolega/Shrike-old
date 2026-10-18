@@ -44,13 +44,33 @@ pub enum Written {
     Deleted,
 }
 
-/// Compare the directory entry at `target` (not following a symlink: one swapped in is a change)
-/// with `expected`.
-fn conflict(target: &Path, expected: &str) -> std::io::Result<Option<Conflict>> {
+impl From<Conflict> for Written {
+    fn from(c: Conflict) -> Self {
+        match c {
+            Conflict::Changed => Written::Changed,
+            Conflict::Deleted => Written::Deleted,
+        }
+    }
+}
+
+/// A write's result: the written file's identity and baseline, or why a checked write didn't run.
+type WriteOutcome = Result<(FileId, String), Conflict>;
+
+/// The directory entry at `target`, not following a symlink (one swapped in is a change); None if
+/// there is none.
+fn entry(target: &Path) -> std::io::Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(target) {
-        Ok(m) => Ok((baseline(&m) != expected).then_some(Conflict::Changed)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(Conflict::Deleted)),
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+/// How `entry` differs from the `expected` baseline, if it does.
+fn conflict(entry: Option<&fs::Metadata>, expected: &str) -> Option<Conflict> {
+    match entry {
+        None => Some(Conflict::Deleted),
+        Some(m) => (baseline(m) != expected).then_some(Conflict::Changed),
     }
 }
 
@@ -61,7 +81,7 @@ fn conflict(target: &Path, expected: &str) -> std::io::Result<Option<Conflict>> 
 /// read-only: Reload still works) and again just before the rename; a mismatch writes nothing.
 /// Residual: a change between that last check and the rename is overwritten (closing it needs
 /// locking; out of scope). Returns the written file's identity and baseline.
-fn write_at(target: &Path, contents: &str, expected: Option<&str>) -> Result<Result<(FileId, String), Conflict>, String> {
+fn write_at(target: &Path, contents: &str, expected: Option<&str>) -> Result<WriteOutcome, String> {
     write_at_with(target, contents, expected, || {}, |tmp, target| tmp.persist(target))
 }
 
@@ -77,16 +97,12 @@ fn write_at_with(
     expected: Option<&str>,
     before_rename: impl FnOnce(),
     persist: impl FnOnce(tempfile::NamedTempFile, &Path) -> PersistResult,
-) -> Result<Result<(FileId, String), Conflict>, String> {
+) -> Result<WriteOutcome, String> {
     let fail = |e: std::io::Error| format!("Could not save {}: {e}", target.display());
-    let check = || match expected {
-        Some(expected) => conflict(target, expected).map_err(fail),
-        None => Ok(None),
-    };
-    if let Some(c) = check()? {
+    let existing = entry(target).map_err(fail)?;
+    if let Some(c) = expected.and_then(|e| conflict(existing.as_ref(), e)) {
         return Ok(Err(c));
     }
-    let existing = fs::symlink_metadata(target).ok();
     // Rename only needs a writable folder, so respect the file's own read-only bit explicitly.
     if existing.as_ref().is_some_and(|m| m.permissions().readonly()) {
         return Err(format!("Could not save {}: the file is read-only.", target.display()));
@@ -109,8 +125,10 @@ fn write_at_with(
     // could absorb an in-place write landing right after our rename into the next save's baseline.
     let meta = tmp.as_file().metadata().map_err(fail)?;
     before_rename();
-    if let Some(c) = check()? {
-        return Ok(Err(c)); // the temp file is removed on drop
+    if let Some(expected) = expected {
+        if let Some(c) = conflict(entry(target).map_err(fail)?.as_ref(), expected) {
+            return Ok(Err(c)); // the temp file is removed on drop
+        }
     }
     persist(tmp, target).map_err(|e| fail(e.error))?;
     Ok(Ok(((meta.dev(), meta.ino()), baseline(&meta))))
@@ -140,7 +158,7 @@ pub fn read_checked(c: &Checked) -> Result<Loaded, String> {
 
 /// Write the checked canonical path itself (no re-resolution), so a target swapped for a symlink
 /// after the check gets replaced and the symlink's (ungranted) target is never written.
-pub fn write_checked(c: &Checked, contents: &str, expected: Option<&str>) -> Result<Result<(FileId, String), Conflict>, String> {
+pub fn write_checked(c: &Checked, contents: &str, expected: Option<&str>) -> Result<WriteOutcome, String> {
     write_at(&c.path, contents, expected)
 }
 
@@ -159,8 +177,7 @@ pub fn save_granted(grants: &Grants, path: &Path, contents: &str, expected: Opti
             let path = grants.grant_written(&checked.path, id).to_string_lossy().into_owned();
             Written::Saved { path, baseline }
         }
-        Err(Conflict::Changed) => Written::Changed,
-        Err(Conflict::Deleted) => Written::Deleted,
+        Err(c) => c.into(),
     })
 }
 

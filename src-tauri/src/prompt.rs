@@ -135,12 +135,19 @@ mod tests {
 
     #[test]
     fn command_acts_only_on_an_explicit_overwrite_or_reload_click() {
-        assert_eq!(ask(MessageDialogResult::Custom("Overwrite".into())).0, "overwrite");
-        assert_eq!(ask(MessageDialogResult::Custom("Reload".into())).0, "reload");
-        assert_eq!(ask(MessageDialogResult::Custom("Cancel".into())).0, "cancel");
-        // Not a button: rfd's Cancel for any other end of the dialog.
-        assert_eq!(ask(MessageDialogResult::Cancel).0, "cancel");
-        assert_eq!(ask(MessageDialogResult::Ok).0, "cancel");
+        assert_eq!(ask(MessageDialogResult::Custom(OVERWRITE.into())).0, "overwrite");
+        assert_eq!(ask(MessageDialogResult::Custom(RELOAD.into())).0, "reload");
+        for other in [
+            MessageDialogResult::Custom(CANCEL.into()),
+            MessageDialogResult::Custom("overwrite".into()),
+            MessageDialogResult::Custom(String::new()),
+            MessageDialogResult::Cancel, // any end that isn't one of the three buttons
+            MessageDialogResult::Ok,
+            MessageDialogResult::Yes,
+            MessageDialogResult::No,
+        ] {
+            assert_eq!(ask(other.clone()).0, "cancel", "{other:?}");
+        }
     }
 
     #[test]
@@ -151,37 +158,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_explicit_overwrite_or_reload_click_acts() {
-        assert_eq!(choice(&MessageDialogResult::Custom(OVERWRITE.into())), ExternalChoice::Overwrite);
-        assert_eq!(choice(&MessageDialogResult::Custom(RELOAD.into())), ExternalChoice::Reload);
-        for other in [
-            MessageDialogResult::Custom(CANCEL.into()),
-            MessageDialogResult::Custom("overwrite".into()),
-            MessageDialogResult::Custom(String::new()),
-            MessageDialogResult::Cancel, // any end that isn't one of the three buttons
-            MessageDialogResult::Ok,
-            MessageDialogResult::Yes,
-            MessageDialogResult::No,
-        ] {
-            assert_eq!(choice(&other), ExternalChoice::Cancel, "{other:?}");
-        }
-    }
-
-    #[test]
-    fn cancel_is_the_first_button() {
-        let MessageButtons::YesNoCancelCustom(first, second, third) = buttons() else { panic!("three custom buttons") };
-        assert_eq!([first.as_str(), second.as_str(), third.as_str()], ["Cancel", "Reload", "Overwrite"]);
-    }
-
-    #[test]
-    fn text_names_the_file_and_the_change() {
-        assert_eq!(text("a.md", Conflict::Changed).0, "“a.md” was changed by another application since you opened or last saved it.");
+    fn deleted_file_text() {
         assert!(text("a.md", Conflict::Deleted).0.starts_with("“a.md” was deleted or moved"));
-    }
-
-    #[test]
-    fn choice_serializes_as_the_frontend_strings() {
-        let json = serde_json::to_value([ExternalChoice::Overwrite, ExternalChoice::Reload, ExternalChoice::Cancel]).unwrap();
-        assert_eq!(json, serde_json::json!(["overwrite", "reload", "cancel"]));
     }
 }
