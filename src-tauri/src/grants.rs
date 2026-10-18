@@ -1,25 +1,29 @@
 //! Grant table: the only files `read_file`/`write_file` will touch. The webview can't add to it;
 //! grants are recorded only by Rust code acting on a user choice:
 //! - the Open / Save / Save As dialogs (`files::pick_open_path`, `files::pick_save_path`),
-//! - CLI and Finder opens (`lib.rs`),
+//! - CLI and Finder opens ([`Grants::grant_launch`], from `lib.rs`),
 //! - later: restoring a recovered document's original path (#11) and MCP `open_file` consent (#9),
-//!   both via [`GrantTable::grant`] (read + write, exact canonical path, app-session lifetime).
+//!   both via [`Grants::grant`] (read + write, exact canonical path, app-session lifetime).
 //!
 //! Keys are canonical paths and every check re-canonicalizes the requested path, so a symlink
-//! retargeted after its grant resolves to a different (ungranted) file.
+//! retargeted after its grant resolves to a different (ungranted) file. [`Checked`] carries the
+//! identity of the file the check saw, so I/O is bound to it (see `files::read_checked`).
+//!
+//! The lock is held only for map lookups/inserts; path resolution and file I/O happen outside it.
 //!
 //! #18 seam: per-folder image approval is a separate grant kind. Store it in its own map with its
-//! own lookup used only by the image loader (after containment and symlink checks); [`GrantTable::check`]
+//! own lookup used only by the image loader (after containment and symlink checks); [`Grants::check`]
 //! must never consult it, so a folder approval never lets `read_file` read files in that folder.
+//!
+//! #11 seam: recovery storage in the app-support dir needs a narrow rule (that one folder, the
+//! recovery file names #11 defines) checked alongside the file map; not added until #11 exists.
 
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-
-/// App-wide grant table (Tauri managed state).
-pub struct Grants(pub Mutex<GrantTable>);
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -45,33 +49,90 @@ impl Access {
     }
 }
 
-#[derive(Default)]
-pub struct GrantTable {
-    files: HashMap<PathBuf, Access>,
+/// (device, inode) of a file.
+pub type FileId = (u64, u64);
+
+/// A path that passed [`Grants::check`]: its canonical form, plus the identity of the file found
+/// there at check time (`None` if nothing existed yet, e.g. Save As to a new file).
+#[derive(Debug)]
+pub struct Checked {
+    pub path: PathBuf,
+    pub id: Option<FileId>,
 }
 
-impl GrantTable {
+#[derive(Default)]
+struct Table {
+    files: HashMap<PathBuf, Access>,
+    /// Launch paths that couldn't be resolved (raw path → error), so opening one reports the real
+    /// error instead of "no access". Only launch paths: no existence oracle for arbitrary paths.
+    launch_errors: HashMap<PathBuf, String>,
+}
+
+/// App-wide grant table (Tauri managed state).
+#[derive(Default)]
+pub struct Grants(Mutex<Table>);
+
+impl Grants {
+    fn table(&self) -> MutexGuard<'_, Table> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Grant read + write on the file at `path`; returns its canonical form (the document path).
-    pub fn grant(&mut self, path: &Path) -> io::Result<PathBuf> {
+    pub fn grant(&self, path: &Path) -> io::Result<PathBuf> {
         self.insert(path, Access::READ_WRITE)
     }
 
-    fn insert(&mut self, path: &Path, access: Access) -> io::Result<PathBuf> {
+    fn insert(&self, path: &Path, access: Access) -> io::Result<PathBuf> {
         let canon = resolve(path)?;
-        let e = self.files.entry(canon.clone()).or_insert(Access { read: false, write: false });
+        let mut t = self.table();
+        let e = t.files.entry(canon.clone()).or_insert(Access { read: false, write: false });
         e.read |= access.read;
         e.write |= access.write;
         Ok(canon)
     }
 
-    /// The canonical path to use for `op` on `path`, or an error if it has no such grant.
-    pub fn check(&self, path: &Path, op: Op) -> Result<PathBuf, String> {
+    /// Grant a CLI/Finder launch file (read + write) and return its document path: canonical, or
+    /// the raw path if it can't be resolved (missing folder) — then nothing is granted and opening
+    /// it reports the resolve error.
+    pub fn grant_launch(&self, path: &str) -> String {
+        match self.grant(Path::new(path)) {
+            Ok(p) => p.to_string_lossy().into_owned(),
+            Err(e) => {
+                let msg = format!("Could not read {path}: {e}");
+                self.table().launch_errors.insert(PathBuf::from(path), msg);
+                path.to_owned()
+            }
+        }
+    }
+
+    /// Check `op` on `path`: the canonical path and file identity to do it on, or an error if it
+    /// has no such grant.
+    pub fn check(&self, path: &Path, op: Op) -> Result<Checked, String> {
         let denied = || format!("Shrike has no access to {}. Open it with File → Open.", path.display());
-        let canon = resolve(path).map_err(|_| denied())?;
-        match self.files.get(&canon) {
-            Some(a) if a.allows(op) => Ok(canon),
+        let canon = match resolve(path) {
+            Ok(c) => c,
+            Err(_) => return Err(self.table().launch_errors.get(path).cloned().unwrap_or_else(denied)),
+        };
+        let id = match fs::symlink_metadata(&canon) {
+            // realpath never ends in a symlink: one here was swapped in after resolving.
+            Ok(m) if m.file_type().is_symlink() => return Err(denied()),
+            Ok(m) => Some((m.dev(), m.ino())),
+            Err(_) => None,
+        };
+        match self.table().files.get(&canon) {
+            Some(a) if a.allows(op) => Ok(Checked { path: canon, id }),
             _ => Err(denied()),
         }
+    }
+
+    /// Where the Save panel starts and what it suggests, from the webview's `suggested` path: only
+    /// its file name is used, plus its folder if `suggested` is itself a granted file (the current
+    /// document), so the webview can't aim the panel at an arbitrary folder.
+    pub fn save_panel_start(&self, suggested: &str) -> (Option<PathBuf>, Option<String>) {
+        let p = Path::new(suggested);
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+        let dir = self.check(p, Op::Write).ok().and_then(|c| c.path.parent().map(Path::to_path_buf));
+        (dir, name)
     }
 }
 
@@ -109,13 +170,13 @@ mod tests {
         let other = dir.join("b.md");
         fs::write(&granted, "a").unwrap();
         fs::write(&other, "secret").unwrap();
-        let mut t = GrantTable::default();
+        let t = Grants::default();
         t.grant(&granted).unwrap();
         let err = read_granted(&t, &other).unwrap_err();
         assert!(err.contains("no access"), "{err}");
         assert!(write_granted(&t, &other, "x").is_err());
         assert_eq!(fs::read_to_string(&other).unwrap(), "secret");
-        assert!(read_granted(&GrantTable::default(), &granted).is_err());
+        assert!(read_granted(&Grants::default(), &granted).is_err());
     }
 
     #[test]
@@ -123,7 +184,7 @@ mod tests {
         let (_d, dir) = dir();
         let p = dir.join("a.md");
         fs::write(&p, "old").unwrap();
-        let mut t = GrantTable::default();
+        let t = Grants::default();
         assert_eq!(t.grant(&p).unwrap(), p);
         assert_eq!(read_granted(&t, &p).unwrap(), "old");
         assert_eq!(write_granted(&t, &p, "new").unwrap(), p);
@@ -136,7 +197,7 @@ mod tests {
         fs::create_dir(dir.join("sub")).unwrap();
         let p = dir.join("a.md");
         fs::write(&p, "x").unwrap();
-        let mut t = GrantTable::default();
+        let t = Grants::default();
         t.grant(&p).unwrap();
         assert_eq!(read_granted(&t, &dir.join("sub/../a.md")).unwrap(), "x");
     }
@@ -145,7 +206,7 @@ mod tests {
     fn save_as_new_file_grants_write() {
         let (_d, dir) = dir();
         let p = dir.join("new.md");
-        let mut t = GrantTable::default();
+        let t = Grants::default();
         assert!(write_granted(&t, &p, "x").is_err());
         assert!(!p.exists());
         assert_eq!(t.grant(&p).unwrap(), p); // what pick_save_path records
@@ -158,7 +219,7 @@ mod tests {
         let (_d, dir) = dir();
         let p = dir.join("a.md");
         fs::write(&p, "old").unwrap();
-        let mut t = GrantTable::default();
+        let t = Grants::default();
         t.insert(&p, Access { read: true, write: false }).unwrap();
         assert_eq!(read_granted(&t, &p).unwrap(), "old");
         assert!(write_granted(&t, &p, "new").is_err());
@@ -170,7 +231,7 @@ mod tests {
         let (_d, dir) = dir();
         let p = dir.join("a.md");
         fs::write(&p, "old").unwrap();
-        let mut t = GrantTable::default();
+        let t = Grants::default();
         t.insert(&p, Access { read: false, write: true }).unwrap();
         assert!(read_granted(&t, &p).is_err());
     }
@@ -184,7 +245,7 @@ mod tests {
         fs::write(&a, "a").unwrap();
         fs::write(&secret, "secret").unwrap();
         symlink(&a, &link).unwrap();
-        let mut t = GrantTable::default();
+        let t = Grants::default();
         assert_eq!(t.grant(&link).unwrap(), a); // canonical target is what's granted
         assert_eq!(read_granted(&t, &link).unwrap(), "a");
         fs::remove_file(&link).unwrap();
@@ -201,7 +262,7 @@ mod tests {
         let link = dir.join("notes.md");
         fs::write(&real, "old").unwrap();
         symlink(&real, &link).unwrap();
-        let mut t = GrantTable::default();
+        let t = Grants::default();
         assert_eq!(t.grant(&link).unwrap(), real);
         assert_eq!(write_granted(&t, &link, "new").unwrap(), real);
         assert_eq!(fs::read_to_string(&real).unwrap(), "new");
@@ -217,7 +278,7 @@ mod tests {
         let (_d, dir) = dir();
         let link = dir.join("link.md");
         symlink(dir.join("gone.md"), &link).unwrap();
-        assert!(GrantTable::default().grant(&link).is_err());
+        assert!(Grants::default().grant(&link).is_err());
     }
 
     #[test]
@@ -228,10 +289,68 @@ mod tests {
         fs::write(dir.join("x/a.md"), "x").unwrap();
         fs::write(dir.join("y/a.md"), "y").unwrap();
         symlink(dir.join("x"), dir.join("d")).unwrap();
-        let mut t = GrantTable::default();
+        let t = Grants::default();
         t.grant(&dir.join("d/a.md")).unwrap();
         fs::remove_file(dir.join("d")).unwrap();
         symlink(dir.join("y"), dir.join("d")).unwrap();
         assert!(read_granted(&t, &dir.join("d/a.md")).is_err());
+    }
+
+    #[test]
+    fn relative_launch_path_becomes_absolute_and_granted() {
+        let dir = std::env::temp_dir().join(format!("shrike-abs-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.md"), "x").unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&dir).unwrap();
+        let g = Grants::default();
+        let got = g.grant_launch("a.md");
+        std::env::set_current_dir(cwd).unwrap();
+        let want = fs::canonicalize(dir.join("a.md")).unwrap();
+        let checked = g.check(&want, Op::Write);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, want.to_string_lossy());
+        assert!(Path::new(&got).is_absolute());
+        assert_eq!(checked.unwrap().path, want);
+    }
+
+    #[test]
+    fn unresolvable_launch_path_reports_not_found_and_grants_nothing() {
+        let (_d, dir) = dir();
+        let raw = dir.join("no/such/file.md").to_string_lossy().into_owned();
+        let g = Grants::default();
+        assert_eq!(g.grant_launch(&raw), raw);
+        let err = g.check(Path::new(&raw), Op::Read).unwrap_err();
+        assert!(err.contains("Could not read") && err.contains("No such file"), "{err}");
+        assert!(!err.contains("no access"), "{err}");
+        fs::create_dir_all(dir.join("no/such")).unwrap();
+        fs::write(&raw, "x").unwrap(); // appearing later doesn't make it granted
+        assert!(g.check(Path::new(&raw), Op::Read).unwrap_err().contains("no access"));
+        // Other unresolvable paths keep the uniform denial (no existence oracle).
+        let other = dir.join("nope/x.md");
+        assert!(g.check(&other, Op::Read).unwrap_err().contains("no access"));
+    }
+
+    #[test]
+    fn save_panel_uses_only_name_from_ungranted_suggestion() {
+        let (_d, dir) = dir();
+        let elsewhere = dir.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        let g = Grants::default();
+        let suggested = elsewhere.join("notes.md").to_string_lossy().into_owned();
+        assert_eq!(g.save_panel_start(&suggested), (None, Some("notes.md".into())));
+        assert_eq!(g.save_panel_start("Untitled.md"), (None, Some("Untitled.md".into())));
+        assert_eq!(g.save_panel_start("../../etc/x.md"), (None, Some("x.md".into())));
+        assert_eq!(g.save_panel_start(""), (None, None));
+    }
+
+    #[test]
+    fn save_panel_starts_in_granted_documents_folder() {
+        let (_d, dir) = dir();
+        let doc = dir.join("doc.md");
+        fs::write(&doc, "x").unwrap();
+        let g = Grants::default();
+        g.grant(&doc).unwrap();
+        assert_eq!(g.save_panel_start(&doc.to_string_lossy()), (Some(dir.clone()), Some("doc.md".into())));
     }
 }
