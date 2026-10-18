@@ -1,10 +1,14 @@
 mod files;
+mod grants;
 mod menu;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
+use std::path::Path;
 use tauri::{Emitter, Manager, RunEvent};
+
+use grants::{GrantTable, Grants};
 
 /// File passed on the command line or via Finder before the frontend was ready.
 struct InitialFile(Mutex<Option<String>>);
@@ -31,18 +35,20 @@ fn mark_ready(state: tauri::State<Started>) {
     }
 }
 
-/// Absolute, symlink-resolved path for a launch file; falls back to the raw path if it can't be
-/// resolved (e.g. missing file), so open still reports the real error.
-fn absolute(path: &str) -> String {
-    std::fs::canonicalize(path).map_or_else(|_| path.to_owned(), |p| p.to_string_lossy().into_owned())
+/// Grant a CLI/Finder launch file (read + write) and return its document path: canonical, or the
+/// raw path if it can't be resolved (missing folder) — then nothing is granted and open fails.
+fn grant_launch(grants: &mut GrantTable, path: &str) -> String {
+    grants.grant(Path::new(path)).map_or_else(|_| path.to_owned(), |p| p.to_string_lossy().into_owned())
 }
 
 pub fn run() {
     let started = Instant::now();
-    let initial = std::env::args().skip(1).find(|a| !a.starts_with('-')).map(|a| absolute(&a));
+    let mut grants = GrantTable::default();
+    let initial = std::env::args().skip(1).find(|a| !a.starts_with('-')).map(|a| grant_launch(&mut grants, &a));
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(InitialFile(Mutex::new(initial)))
+        .manage(Grants(Mutex::new(grants)))
         .manage(Quitting(AtomicBool::new(false)))
         .manage(Started(started))
         .menu(menu::build)
@@ -52,6 +58,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             files::read_file,
             files::write_file,
+            files::pick_open_path,
+            files::pick_save_path,
             take_initial_file,
             quit_app,
             mark_ready
@@ -72,7 +80,7 @@ pub fn run() {
         #[cfg(target_os = "macos")]
         RunEvent::Opened { urls } => {
             if let Some(path) = urls.iter().find_map(|u| u.to_file_path().ok()) {
-                let p = absolute(&path.to_string_lossy());
+                let p = grant_launch(&mut app.state::<Grants>().0.lock().unwrap(), &path.to_string_lossy());
                 *app.state::<InitialFile>().0.lock().unwrap() = Some(p.clone());
                 let _ = app.emit("open-path", p);
             }
@@ -83,25 +91,31 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::absolute;
+    use super::*;
+    use grants::Op;
 
     #[test]
-    fn relative_path_becomes_absolute() {
+    fn relative_launch_path_becomes_absolute_and_granted() {
         let dir = std::env::temp_dir().join(format!("shrike-abs-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.md"), "x").unwrap();
         let cwd = std::env::current_dir().unwrap();
         std::env::set_current_dir(&dir).unwrap();
-        let got = absolute("a.md");
+        let mut grants = GrantTable::default();
+        let got = grant_launch(&mut grants, "a.md");
         std::env::set_current_dir(cwd).unwrap();
         let want = std::fs::canonicalize(dir.join("a.md")).unwrap();
+        let checked = grants.check(&want, Op::Write);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(got, want.to_string_lossy());
-        assert!(std::path::Path::new(&got).is_absolute());
+        assert!(Path::new(&got).is_absolute());
+        assert_eq!(checked.unwrap(), want);
     }
 
     #[test]
-    fn unresolvable_path_is_kept_raw() {
-        assert_eq!(absolute("no/such/file.md"), "no/such/file.md");
+    fn unresolvable_launch_path_is_kept_raw_and_not_granted() {
+        let mut grants = GrantTable::default();
+        assert_eq!(grant_launch(&mut grants, "no/such/file.md"), "no/such/file.md");
+        assert!(grants.check(Path::new("no/such/file.md"), Op::Read).is_err());
     }
 }

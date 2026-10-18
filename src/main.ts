@@ -3,21 +3,17 @@ import { EditorView } from "@codemirror/view";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { message, open, save } from "@tauri-apps/plugin-dialog";
+import { message } from "@tauri-apps/plugin-dialog";
 import { DocumentController, type Host, type SaveChoice } from "./controller";
 import { setEditableEffect, toggleModeEffect } from "./editor";
-
-const MD_FILTER = [{ name: "Markdown", extensions: ["md", "markdown", "mdown", "txt"] }];
 
 function makeHost(setTitle: (t: string) => void): Host {
   return {
     readFile: (path) => invoke<string>("read_file", { path }),
-    writeFile: (path, contents) => invoke<void>("write_file", { path, contents }),
-    pickOpenPath: async () => {
-      const p = await open({ multiple: false, directory: false, filters: MD_FILTER });
-      return typeof p === "string" ? p : null;
-    },
-    pickSavePath: async (suggested) => (await save({ defaultPath: suggested, filters: MD_FILTER })) ?? null,
+    writeFile: (path, contents) => invoke<string>("write_file", { path, contents }),
+    // Shown by Rust, which records the file grant; read_file/write_file reject ungranted paths.
+    pickOpenPath: () => invoke<string | null>("pick_open_path"),
+    pickSavePath: (suggested) => invoke<string | null>("pick_save_path", { suggested }),
     askSaveChanges: async (name): Promise<SaveChoice> => {
       const r = await message(`Do you want to save the changes you made to “${name}”?`, {
         title: "Shrike",

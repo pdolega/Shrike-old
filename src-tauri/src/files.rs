@@ -1,6 +1,12 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::MutexGuard;
+
+use tauri::{AppHandle, Manager, Window};
+use tauri_plugin_dialog::{DialogExt, FilePath};
+
+use crate::grants::{GrantTable, Grants, Op};
 
 pub fn read_text(path: &Path) -> Result<String, String> {
     let bytes = fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
@@ -42,18 +48,76 @@ pub fn write_text(path: &Path, contents: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Read `path` if the grant table allows it, via its canonical form.
+pub fn read_granted(grants: &GrantTable, path: &Path) -> Result<String, String> {
+    read_text(&grants.check(path, Op::Read)?)
+}
+
+/// Write `path` if the grant table allows it; returns the document's new path, `realpath` of the
+/// written file (saving onto a symlink yields its target).
+pub fn write_granted(grants: &GrantTable, path: &Path, contents: &str) -> Result<PathBuf, String> {
+    let target = grants.check(path, Op::Write)?;
+    write_text(&target, contents)?;
+    Ok(fs::canonicalize(&target).unwrap_or(target))
+}
+
+fn table(app: &AppHandle) -> MutexGuard<'_, GrantTable> {
+    app.state::<Grants>().inner().0.lock().unwrap()
+}
+
 #[tauri::command]
-pub async fn read_file(path: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || read_text(Path::new(&path)))
+pub async fn read_file(app: AppHandle, path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || read_granted(&table(&app), Path::new(&path)))
         .await
         .map_err(|e| format!("Could not read file: {e}"))?
 }
 
 #[tauri::command]
-pub async fn write_file(path: String, contents: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || write_text(Path::new(&path), &contents))
+pub async fn write_file(app: AppHandle, path: String, contents: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        write_granted(&table(&app), Path::new(&path), &contents).map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| format!("Could not save file: {e}"))?
+}
+
+const MD_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "txt"];
+
+/// Grant the path the user picked; returns its canonical form, or None if they cancelled.
+fn grant_picked(app: &AppHandle, picked: Option<FilePath>) -> Result<Option<String>, String> {
+    let Some(picked) = picked else { return Ok(None) };
+    let path = picked.into_path().map_err(|e| format!("Unsupported file location: {e}"))?;
+    let canon = table(app).grant(&path).map_err(|e| format!("Could not use {}: {e}", path.display()))?;
+    Ok(Some(canon.to_string_lossy().into_owned()))
+}
+
+/// Open panel shown by Rust (so the webview can't pick the path): grants and returns the
+/// canonical path of the chosen file.
+#[tauri::command]
+pub async fn pick_open_path(app: AppHandle, window: Window) -> Result<Option<String>, String> {
+    let dialog = window.dialog().file().set_parent(&window).add_filter("Markdown", MD_EXTENSIONS);
+    let picked = tauri::async_runtime::spawn_blocking(move || dialog.blocking_pick_file())
         .await
-        .map_err(|e| format!("Could not save file: {e}"))?
+        .map_err(|e| format!("Open dialog failed: {e}"))?;
+    grant_picked(&app, picked)
+}
+
+/// Save panel shown by Rust, pre-filled from `suggested` (a hint only; the user confirms the
+/// location): grants and returns the canonical path to write.
+#[tauri::command]
+pub async fn pick_save_path(app: AppHandle, window: Window, suggested: String) -> Result<Option<String>, String> {
+    let mut dialog = window.dialog().file().set_parent(&window).add_filter("Markdown", MD_EXTENSIONS);
+    let suggested = Path::new(&suggested);
+    if let Some(dir) = suggested.parent().filter(|d| d.is_absolute()) {
+        dialog = dialog.set_directory(dir);
+    }
+    if let Some(name) = suggested.file_name() {
+        dialog = dialog.set_file_name(name.to_string_lossy());
+    }
+    let picked = tauri::async_runtime::spawn_blocking(move || dialog.blocking_save_file())
+        .await
+        .map_err(|e| format!("Save dialog failed: {e}"))?;
+    grant_picked(&app, picked)
 }
 
 #[cfg(test)]
