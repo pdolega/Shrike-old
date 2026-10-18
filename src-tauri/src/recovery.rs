@@ -18,14 +18,21 @@
 //! the previous one, so a page leaves at most one snapshot behind. When the page reloads (wry
 //! reloads it after a content-process crash) its id is orphaned: the new page is offered it like
 //! a crash snapshot, and a clean quit keeps it for the next launch unless it was recovered and
-//! then saved or discarded.
+//! then saved or discarded. Each reload starts a new page epoch; a write the old page started
+//! lands as that page's (orphaned), never as the new page's.
+//!
+//! One process per dir: [`Store::new`] takes an exclusive `flock` on `<dir>/.lock` for the
+//! process lifetime. A process without it (a second instance, e.g. a dev build sharing the
+//! identifier) still snapshots its own documents but never offers, deletes or cleans up anything
+//! it didn't commit.
 
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::os::unix::io::AsRawFd;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -110,6 +117,8 @@ struct Entry {
 struct Prepared {
     id: String,
     generation: u64,
+    /// Page epoch when the commit was requested.
+    epoch: u64,
     tmp: tempfile::NamedTempFile,
 }
 
@@ -117,12 +126,29 @@ struct Prepared {
 pub struct Store {
     dir: Option<PathBuf>,
     entries: Mutex<HashMap<String, Entry>>,
+    /// The current page claimed its recovery offer.
     offered: AtomicBool,
+    /// Earlier runs' snapshots were offered (once per process; later pages see only orphans).
+    earlier_offered: AtomicBool,
+    /// Page loads so far; changed only under the entries lock.
+    epoch: AtomicU64,
     /// Quitting was approved ([`Store::close`]): every later commit is dropped.
     closed: AtomicBool,
+    /// The held `flock` on `<dir>/.lock`; None: another process has the dir (or no dir).
+    lock: Mutex<Option<fs::File>>,
 }
 
 const TEMP_PREFIX: &str = ".tmp";
+const LOCK_FILE: &str = ".lock";
+
+/// Exclusive, non-blocking `flock` on `<dir>/.lock` (dir created 0700 if needed). Released when the
+/// file is closed, i.e. when the process exits, however it exits.
+fn lock_dir(dir: &Path) -> Option<fs::File> {
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).ok()?;
+    let f = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(dir.join(LOCK_FILE)).ok()?;
+    // SAFETY: flock on a descriptor we own; no memory is passed.
+    (unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(f)
+}
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -136,16 +162,42 @@ struct Header {
 }
 
 impl Store {
-    /// Removes temp files a crash mid-write left in `dir` (one run at a time: none is in flight).
+    /// Takes the dir's lock; if it got it, removes temp files a crash mid-write left (no other
+    /// process uses the dir, so none is in flight).
     pub fn new(dir: Option<PathBuf>) -> Self {
-        if let Some(entries) = dir.as_deref().and_then(|d| fs::read_dir(d).ok()) {
-            for e in entries.flatten() {
+        let lock = dir.as_deref().and_then(lock_dir);
+        if lock.is_some() {
+            for e in dir.as_deref().and_then(|d| fs::read_dir(d).ok()).into_iter().flatten().flatten() {
                 if e.file_name().to_string_lossy().starts_with(TEMP_PREFIX) {
                     let _ = fs::remove_file(e.path());
                 }
             }
         }
-        Store { dir, entries: Mutex::default(), offered: AtomicBool::new(false), closed: AtomicBool::new(false) }
+        Store {
+            dir,
+            entries: Mutex::default(),
+            offered: AtomicBool::new(false),
+            earlier_offered: AtomicBool::new(false),
+            epoch: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+            lock: Mutex::new(lock),
+        }
+    }
+
+    /// This process holds the dir's lock.
+    fn primary(&self) -> bool {
+        self.lock.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+    }
+
+    /// Test hook: what this process exiting does to the dir's lock.
+    #[cfg(test)]
+    pub fn release_lock(&self) {
+        self.lock.lock().unwrap().take();
+    }
+
+    /// The current page epoch (captured when a commit is requested).
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
     }
 
     fn entries(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
@@ -174,13 +226,19 @@ impl Store {
     }
 
     /// Commit `s` (see the module doc for when it is dropped).
+    #[cfg(test)]
     pub fn commit(&self, s: Snapshot) -> Result<Committed, String> {
-        let p = self.prepare(s)?;
+        self.commit_at(s, self.epoch())
+    }
+
+    /// [`Store::commit`] for a request made during page epoch `epoch`.
+    pub fn commit_at(&self, s: Snapshot, epoch: u64) -> Result<Committed, String> {
+        let p = self.prepare(s, epoch)?;
         self.finish(p)
     }
 
     /// The slow half, outside the lock: serialize and write a temp file in the recovery dir.
-    fn prepare(&self, mut s: Snapshot) -> Result<Prepared, String> {
+    fn prepare(&self, mut s: Snapshot, epoch: u64) -> Result<Prepared, String> {
         self.file(&s.id)?;
         let dir = self.dir()?;
         let fail = |e: io::Error| format!("Could not write recovery snapshot: {e}");
@@ -194,7 +252,7 @@ impl Store {
         let mut tmp = tempfile::Builder::new().prefix(TEMP_PREFIX).tempfile_in(dir).map_err(fail)?;
         tmp.write_all(&bytes).map_err(fail)?;
         tmp.as_file().sync_all().map_err(fail)?;
-        Ok(Prepared { id: s.id, generation: s.generation, tmp })
+        Ok(Prepared { id: s.id, generation: s.generation, epoch, tmp })
     }
 
     /// The decision and the rename, under the lock. A dropped commit's temp file is removed.
@@ -212,6 +270,12 @@ impl Store {
         p.tmp.persist(&file).map_err(|e| format!("Could not write recovery snapshot: {}", e.error))?;
         e.on_disk = Some(p.generation);
         e.live = true;
+        if p.epoch != self.epoch() {
+            // Requested by a page that has since reloaded: that page's snapshot, so orphaned (unless
+            // the new page already owns the id); the new page's ownership is untouched.
+            e.orphaned |= !e.owned;
+            return Ok(Committed::Written);
+        }
         e.orphaned = false;
         let previous = map.iter().find(|(id, e)| e.owned && **id != p.id).map(|(id, _)| id.clone());
         map.get_mut(&p.id).expect("entry just used").owned = true;
@@ -220,15 +284,15 @@ impl Store {
             let prev_file = self.file(&prev)?;
             let e = map.get_mut(&prev).expect("found above");
             e.owned = false;
-            Self::release(e, &prev_file, u64::MAX)?;
+            Self::release(e, &prev_file, u64::MAX, true)?;
         }
         Ok(Committed::Written)
     }
 
-    /// Raise `e`'s high-water to `high_water` and delete its file if at or below it.
-    fn release(e: &mut Entry, file: &Path, high_water: u64) -> Result<(), String> {
+    /// Raise `e`'s high-water to `high_water` and, if `delete`, delete its file if at or below it.
+    fn release(e: &mut Entry, file: &Path, high_water: u64, delete: bool) -> Result<(), String> {
         e.high_water = Some(e.high_water.map_or(high_water, |m| m.max(high_water)));
-        if e.on_disk.is_some_and(|g| g <= high_water) {
+        if delete && e.on_disk.is_some_and(|g| g <= high_water) {
             match fs::remove_file(file) {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -244,7 +308,10 @@ impl Store {
     pub fn discard(&self, id: &str, high_water: u64) -> Result<(), String> {
         let file = self.file(id)?;
         let mut map = self.entries();
-        Self::release(Self::entry(&mut map, id, &file), &file, high_water)
+        let e = Self::entry(&mut map, id, &file);
+        // Without the dir's lock, only this process's own snapshots are its to delete.
+        let delete = e.live || self.primary();
+        Self::release(e, &file, high_water, delete)
     }
 
     /// Quitting was approved: delete the current page's snapshot (its document was saved or
@@ -267,13 +334,31 @@ impl Store {
 
     /// A page is (re)loading: the previous page's id is orphaned, and the new page may be offered
     /// recovery again.
+    /// The new page is offered recovery again only if this orphaned something (and then only
+    /// orphans: earlier runs' snapshots are offered once per process).
     pub fn page_loaded(&self) {
         let mut map = self.entries();
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        let mut orphaned = false;
         for e in map.values_mut().filter(|e| e.owned) {
             e.owned = false;
             e.orphaned = true;
+            orphaned = true;
         }
-        self.offered.store(false, Ordering::SeqCst);
+        if orphaned {
+            self.offered.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// What [`take_recovery`] offers: nothing without the dir's lock, or if this page was offered
+    /// already; the newest snapshot not committed by this run (or orphaned) the first time per
+    /// process, then only this run's orphans.
+    pub fn offer(&self) -> Option<Snapshot> {
+        if !self.primary() || !self.claim_offer() {
+            return None;
+        }
+        let orphans_only = self.earlier_offered.swap(true, Ordering::SeqCst);
+        self.newest_where(orphans_only)
     }
 
     /// True the first time only: recovery is offered once per page.
@@ -282,7 +367,13 @@ impl Store {
     }
 
     /// The newest readable snapshot of the current format not committed by this run (or orphaned).
+    #[cfg(test)]
     pub fn newest(&self) -> Option<Snapshot> {
+        self.newest_where(false)
+    }
+
+    /// [`Store::newest`], among this run's orphans only if `orphans_only`.
+    fn newest_where(&self, orphans_only: bool) -> Option<Snapshot> {
         let dir = self.dir.as_deref()?;
         let mut best: Option<Snapshot> = None;
         for entry in fs::read_dir(dir).ok()?.flatten() {
@@ -290,7 +381,11 @@ impl Store {
             let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".json")).filter(|id| recovery_file(dir, id).is_ok()) else {
                 continue;
             };
-            if self.entries().get(id).is_some_and(|e| e.live && !e.orphaned) {
+            let skip = match self.entries().get(id) {
+                Some(e) => !e.orphaned && (e.live || orphans_only),
+                None => orphans_only,
+            };
+            if skip {
                 continue;
             }
             let Ok(bytes) = fs::read(entry.path()) else { continue };
@@ -366,9 +461,17 @@ pub async fn recovery_commit<R: Runtime>(app: AppHandle<R>, snapshot: Snapshot) 
             return Err(format!("Recovery snapshot refused: no access to {p}."));
         }
     }
-    tauri::async_runtime::spawn_blocking(move || app.state::<Store>().commit(snapshot))
+    let job = commit_job(&app.state::<Store>(), snapshot);
+    tauri::async_runtime::spawn_blocking(move || job(&app.state::<Store>()))
         .await
         .map_err(|e| format!("Could not write recovery snapshot: {e}"))?
+}
+
+/// A commit for the page asking now: the epoch is taken here, before any wait, so if the page
+/// reloads before the write runs, the write is the old page's.
+fn commit_job(store: &Store, snapshot: Snapshot) -> impl FnOnce(&Store) -> Result<Committed, String> {
+    let epoch = store.epoch();
+    move |store| store.commit_at(snapshot, epoch)
 }
 
 #[tauri::command]
@@ -378,17 +481,14 @@ pub async fn recovery_discard<R: Runtime>(app: AppHandle<R>, id: String, high_wa
         .map_err(|e| format!("Could not delete recovery snapshot: {e}"))?
 }
 
-/// Once per page load, at its launch: if a snapshot from a run that didn't exit cleanly (or from a
-/// page that crashed in this run) is on disk, ask
-/// (sheet on `window`) whether to recover it. Single-document app: only the newest is offered;
-/// any others stay on disk and are offered, newest first, by later launches (never deleted unasked).
+/// At each page's boot: if [`Store::offer`] finds a snapshot from a run that didn't exit cleanly
+/// (or from a page that crashed in this run), ask (sheet on `window`) whether to recover it.
+/// Single-document app: only the newest is offered; any others stay on disk and are offered,
+/// newest first, by later launches (never deleted unasked).
 #[tauri::command]
 pub async fn take_recovery<R: Runtime>(app: AppHandle<R>, window: Window<R>) -> Result<Option<Snapshot>, String> {
-    if !app.state::<Store>().claim_offer() {
-        return Ok(None);
-    }
     let a = app.clone();
-    let found = tauri::async_runtime::spawn_blocking(move || a.state::<Store>().newest())
+    let found = tauri::async_runtime::spawn_blocking(move || a.state::<Store>().offer())
         .await
         .map_err(|e| format!("Could not read recovery snapshots: {e}"))?;
     let Some(s) = found else { return Ok(None) };
@@ -440,6 +540,7 @@ mod tests {
 
     /// A new run (fresh process state) against the same dir.
     fn relaunch(s: &Store) -> Store {
+        s.release_lock(); // that process is gone: its lock with it
         Store::new(s.dir.clone())
     }
 
@@ -450,7 +551,7 @@ mod tests {
 
     fn files(s: &Store) -> Vec<String> {
         let mut v: Vec<String> = fs::read_dir(s.dir().unwrap())
-            .map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n != LOCK_FILE).collect())
             .unwrap_or_default();
         v.sort();
         v
@@ -501,8 +602,8 @@ mod tests {
     #[test]
     fn reversed_completion_of_two_writes_keeps_the_newer() {
         let (_d, s) = store();
-        let older = s.prepare(snap(ID, 4, "older")).unwrap();
-        let newer = s.prepare(snap(ID, 5, "newer")).unwrap();
+        let older = s.prepare(snap(ID, 4, "older"), s.epoch()).unwrap();
+        let newer = s.prepare(snap(ID, 5, "newer"), s.epoch()).unwrap();
         assert_eq!(s.finish(newer).unwrap(), Committed::Written);
         assert_eq!(s.finish(older).unwrap(), Committed::Stale);
         assert_eq!(on_disk(&s, ID).unwrap().text, "newer");
@@ -514,8 +615,8 @@ mod tests {
         let (_d, s) = store();
         let s = Arc::new(s);
         for round in 0..20u64 {
-            let older = s.prepare(snap(ID, 2 * round + 1, "older")).unwrap();
-            let newer = s.prepare(snap(ID, 2 * round + 2, "newer")).unwrap();
+            let older = s.prepare(snap(ID, 2 * round + 1, "older"), s.epoch()).unwrap();
+            let newer = s.prepare(snap(ID, 2 * round + 2, "newer"), s.epoch()).unwrap();
             let s2 = s.clone();
             let t = std::thread::spawn(move || s2.finish(newer).unwrap());
             let a = s.finish(older).unwrap();
@@ -529,7 +630,7 @@ mod tests {
     fn write_finishing_after_save_deleted_it_does_not_recreate_it() {
         let (_d, s) = store();
         s.commit(snap(ID, 1, "a")).unwrap();
-        let late = s.prepare(snap(ID, 2, "ab")).unwrap(); // snapshot of the text being saved
+        let late = s.prepare(snap(ID, 2, "ab"), s.epoch()).unwrap(); // snapshot of the text being saved
         s.discard(ID, 2).unwrap(); // the save succeeded at generation 2
         assert!(on_disk(&s, ID).is_none());
         assert_eq!(s.finish(late).unwrap(), Committed::Stale);
@@ -692,6 +793,7 @@ mod tests {
         let mut x = snap(ID, 3, "unsaved");
         x.path = Some(file.to_string_lossy().into_owned());
         s.commit(x).unwrap();
+        s.release_lock(); // that run is over; each `take` below is a launch
         let dir = s.dir().unwrap();
         // Any end but an explicit click: nothing restored, nothing deleted.
         for other in [
@@ -760,11 +862,9 @@ mod tests {
     fn page_reload_orphans_its_snapshot_offers_it_and_a_clean_quit_keeps_it() {
         let (_d, s) = store();
         s.commit(snap(ID, 5, "before the content process crashed")).unwrap();
-        assert!(s.claim_offer());
-        assert!(s.newest().is_none());
+        assert!(s.offer().is_none(), "its own snapshot isn't offered to the page");
         s.page_loaded(); // wry reloads the page
-        assert!(s.claim_offer(), "the new page is offered recovery");
-        let offered = s.newest().unwrap();
+        let offered = s.offer().expect("the new page is offered recovery");
         assert_eq!((offered.id.as_str(), offered.generation), (ID, 5));
         // Recover → restored with its id; the snapshot stays until saved or discarded.
         let got = resolve(&s, &Grants::default(), offered, Choice::Recover).unwrap().unwrap();
@@ -783,12 +883,131 @@ mod tests {
         let fresh = "11111111-2222-3333-4444-555555555555";
         s.commit(snap(ID, 5, "crashed page")).unwrap();
         s.page_loaded();
-        assert!(s.claim_offer()); // offered, user chose Keep (or Escape)
+        assert!(s.offer().is_some()); // offered, user chose Keep (or Escape)
         s.commit(snap(fresh, 1, "new page's document")).unwrap();
         assert!(on_disk(&s, ID).is_some(), "an orphan isn't owned by the new page: not discarded");
         s.close();
         assert!(on_disk(&s, fresh).is_none());
         assert_eq!(relaunch(&s).newest().unwrap().text, "crashed page");
+    }
+
+    #[test]
+    fn epoch_old_page_write_finishing_after_reload_is_still_offered() {
+        let (_d, s) = store();
+        s.commit(snap(ID, 5, "before crash")).unwrap();
+        let pending = s.prepare(snap(ID, 6, "latest before crash"), s.epoch()).unwrap();
+        s.page_loaded();
+        assert_eq!(s.newest().unwrap().text, "before crash");
+        assert_eq!(s.finish(pending).unwrap(), Committed::Written);
+        assert_eq!(s.newest().map(|x| x.text), Some("latest before crash".into()));
+    }
+
+    #[test]
+    fn epoch_old_page_write_finishing_after_reload_survives_clean_quit() {
+        let (_d, s) = store();
+        s.commit(snap(ID, 5, "before crash")).unwrap();
+        let pending = s.prepare(snap(ID, 6, "latest before crash"), s.epoch()).unwrap();
+        s.page_loaded();
+        assert_eq!(s.finish(pending).unwrap(), Committed::Written);
+        s.close();
+        assert_eq!(relaunch(&s).newest().map(|x| x.text), Some("latest before crash".into()));
+    }
+
+    #[test]
+    fn epoch_old_page_write_must_not_delete_new_pages_snapshot() {
+        let (_d, s) = store();
+        let fresh = "11111111-2222-3333-4444-555555555555";
+        s.commit(snap(ID, 5, "crashed page")).unwrap();
+        let pending = s.prepare(snap(ID, 6, "crashed page latest"), s.epoch()).unwrap();
+        s.page_loaded();
+        // The new page explicitly discards the offered snapshot, then types in a fresh document.
+        s.discard(ID, 5).unwrap();
+        s.commit(snap(fresh, 1, "new page unsaved work")).unwrap();
+        assert_eq!(s.finish(pending).unwrap(), Committed::Written);
+        assert_eq!(on_disk(&s, fresh).map(|x| x.text), Some("new page unsaved work".into()));
+    }
+
+    #[test]
+    fn commit_request_belongs_to_the_page_that_made_it() {
+        let (_d, s) = store();
+        let fresh = "11111111-2222-3333-4444-555555555555";
+        s.commit(snap(fresh, 1, "x")).unwrap();
+        let job = commit_job(&s, snap(ID, 1, "requested before the reload"));
+        s.page_loaded();
+        assert_eq!(job(&s).unwrap(), Committed::Written);
+        assert_eq!(s.offer().unwrap().text, "requested before the reload", "orphaned, so offered");
+    }
+
+    #[test]
+    fn stale_epoch_write_never_takes_the_new_pages_ownership() {
+        let (_d, s) = store();
+        let fresh = "11111111-2222-3333-4444-555555555555";
+        s.commit(snap(ID, 5, "crashed page")).unwrap();
+        let old_epoch = s.epoch();
+        s.page_loaded();
+        // The old page's write, requested before the reload, lands now under another id: it is
+        // the crashed page's (orphaned), so the new page is offered it.
+        let other = "22222222-0000-0000-0000-000000000000";
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(s.commit_at(snap(other, 1, "old page, other id"), old_epoch).unwrap(), Committed::Written);
+        assert_eq!(s.offer().unwrap().text, "old page, other id");
+        s.commit(snap(fresh, 1, "new page")).unwrap();
+        assert_eq!(s.commit_at(snap(other, 2, "old page, later"), old_epoch).unwrap(), Committed::Written);
+        assert_eq!(on_disk(&s, fresh).unwrap().text, "new page", "not auto-discarded");
+        assert_eq!(on_disk(&s, ID).unwrap().text, "crashed page");
+        s.close(); // deletes only the new page's own
+        assert!(on_disk(&s, fresh).is_none());
+        assert!(on_disk(&s, other).is_some() && on_disk(&s, ID).is_some());
+    }
+
+    #[test]
+    fn a_second_process_neither_offers_nor_deletes_what_it_did_not_commit() {
+        let (_d, first) = store();
+        first.commit(snap(ID, 1, "first process's open draft")).unwrap();
+        let dir = first.dir().unwrap().to_path_buf();
+        fs::write(dir.join(".tmpInFlight"), b"first process writing").unwrap();
+        let second = Store::new(Some(dir.clone()));
+        assert!(first.primary() && !second.primary());
+        assert!(dir.join(".tmpInFlight").exists(), "no cleanup without the lock");
+        assert!(second.offer().is_none());
+        second.discard(ID, 1).unwrap();
+        assert!(on_disk(&first, ID).is_some(), "not its snapshot to delete");
+        // It still snapshots (and discards) its own documents.
+        let own = "33333333-0000-0000-0000-000000000000";
+        assert_eq!(second.commit(snap(own, 1, "second's")).unwrap(), Committed::Written);
+        second.discard(own, 1).unwrap();
+        assert!(on_disk(&second, own).is_none());
+        // The first process exits: the next launch gets the lock, the draft, and cleans up.
+        drop(second);
+        first.release_lock();
+        let next = Store::new(Some(dir.clone()));
+        assert!(next.primary());
+        assert_eq!(next.offer().unwrap().text, "first process's open draft");
+        assert!(!dir.join(".tmpInFlight").exists());
+        assert!(dir.join(LOCK_FILE).exists(), "the lock file isn't cleaned up or listed");
+    }
+
+    #[test]
+    fn earlier_runs_snapshots_are_offered_once_per_process_reloads_offer_only_orphans() {
+        let (_d, s) = store();
+        let earlier = "eeeeeeee-0000-0000-0000-000000000000";
+        s.commit(snap(earlier, 1, "earlier run")).unwrap();
+        let s = relaunch(&s);
+        assert_eq!(s.offer().unwrap().text, "earlier run"); // the user chose Keep
+        assert!(s.offer().is_none(), "once per page");
+        s.page_loaded(); // a reload with nothing to orphan: no new offer
+        assert!(s.offer().is_none());
+        s.commit(snap(ID, 1, "this run")).unwrap();
+        s.page_loaded();
+        // Make the earlier run's look newest: still not offered again.
+        let mut e: serde_json::Value = serde_json::from_slice(&fs::read(s.file(earlier).unwrap()).unwrap()).unwrap();
+        e["savedAt"] = u64::MAX.into();
+        fs::write(s.file(earlier).unwrap(), e.to_string()).unwrap();
+        assert_eq!(s.offer().unwrap().text, "this run"); // the user chose Keep again
+        assert!(s.offer().is_none());
+        // This page never committed: its reload orphans nothing, so no new offer of that orphan.
+        s.page_loaded();
+        assert!(s.offer().is_none());
     }
 
     #[test]
@@ -803,10 +1022,12 @@ mod tests {
     }
 
     #[test]
-    fn offered_once_per_run() {
+    fn offered_once_per_page() {
         let (_d, s) = store();
-        assert!(s.claim_offer());
-        assert!(!s.claim_offer());
+        s.commit(snap(ID, 1, "x")).unwrap();
+        let s = relaunch(&s);
+        assert!(s.offer().is_some());
+        assert!(s.offer().is_none());
     }
 
     #[test]
@@ -832,13 +1053,14 @@ mod tests {
     fn commit_command_refuses_an_ungranted_path() {
         let (_d, s) = store();
         let dir = s.dir.clone().unwrap();
+        s.release_lock(); // each IPC app below is a run of its own against the dir
         let mut x = snap(ID, 1, "x");
         x.path = Some("/etc/hosts".into());
         let body = serde_json::json!({ "snapshot": x });
         let builder = tauri::test::mock_builder().manage(Grants::default()).manage(Store::new(Some(dir.clone())));
         let err = crate::ipc_test::invoke(builder, "recovery_commit", body).unwrap_err();
         assert!(err.to_string().contains("no access"), "{err}");
-        assert!(!dir.exists());
+        assert!(!dir.join(format!("{ID}.json")).exists());
         // Untitled, and the document's own (granted) path, are fine.
         let builder = tauri::test::mock_builder().manage(Grants::default()).manage(Store::new(Some(dir.clone())));
         let body = serde_json::json!({ "snapshot": snap(ID, 1, "x") });

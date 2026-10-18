@@ -64,6 +64,14 @@ fn page_started<R: Runtime, M: Manager<R>>(m: &M) {
     }
 }
 
+/// The page-load hook (registered in [`run`]; a pass-through, as the mock runtime has no page
+/// loads to drive it with): a page starting to load runs [`page_started`].
+fn page_load<R: Runtime, M: Manager<R>>(m: &M, event: tauri::webview::PageLoadEvent) {
+    if event == tauri::webview::PageLoadEvent::Started {
+        page_started(m);
+    }
+}
+
 /// Prints launch-to-editable time when SHRIKE_TIMING is set (one call at boot; never on keystrokes).
 #[tauri::command]
 fn mark_ready(state: tauri::State<Started>) {
@@ -126,11 +134,7 @@ pub fn run() {
     let app = manage_state(tauri::Builder::default(), initial, grants, started)
         .plugin(tauri_plugin_dialog::init())
         .menu(menu::build)
-        .on_page_load(|webview, payload| {
-            if payload.event() == tauri::webview::PageLoadEvent::Started {
-                page_started(webview);
-            }
-        })
+        .on_page_load(|webview, payload| page_load(webview, payload.event()))
         .on_menu_event(|app, event| {
             let _ = app.emit("menu", event.id().as_ref());
         })
@@ -192,7 +196,12 @@ pub(crate) mod ipc_test {
             headers: Default::default(),
             invoke_key: INVOKE_KEY.to_string(),
         };
-        get_ipc_response(&webview, req).map(|b| b.deserialize::<serde_json::Value>().unwrap())
+        let got = get_ipc_response(&webview, req).map(|b| b.deserialize::<serde_json::Value>().unwrap());
+        // The test app is never dropped: end its run as an exit would, releasing the recovery lock.
+        if let Some(store) = tauri::Manager::try_state::<crate::recovery::Store>(&app) {
+            store.release_lock();
+        }
+        got
     }
 }
 
@@ -348,7 +357,8 @@ mod tests {
         store.commit(s).unwrap(); // the page's id (the planted one was discarded by this commit)
         ipc_test::invoke(b.manage(store), "quit_app", serde_json::json!({})).unwrap();
         assert_eq!(fake.calls(), ["exit"]);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).filter(|n| n != ".lock").collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[test]
@@ -366,9 +376,20 @@ mod tests {
         .unwrap();
         let store = app.state::<recovery::Store>();
         store.commit(s).unwrap();
-        assert!(store.newest().is_none());
-        page_started(&app);
-        assert_eq!(store.newest().unwrap().id, "crashed");
+        assert!(store.offer().is_none());
+        page_load(&app, tauri::webview::PageLoadEvent::Finished);
+        assert!(store.offer().is_none(), "only a load that starts");
+        page_load(&app, tauri::webview::PageLoadEvent::Started);
+        assert_eq!(store.offer().unwrap().id, "crashed");
+    }
+
+    /// The mock runtime fires no page loads, so check the registration [`run`] makes by reading it.
+    #[test]
+    fn run_registers_the_page_load_hook() {
+        let src = include_str!("lib.rs");
+        let run = &src[src.find("pub fn run()").unwrap()..];
+        let run = &run[..run.find("\n}\n").unwrap()];
+        assert_eq!(run.matches(".on_page_load(|webview, payload| page_load(webview, payload.event()))").count(), 1);
     }
 
     #[test]
