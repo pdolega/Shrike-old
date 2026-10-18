@@ -53,9 +53,14 @@ const identityField = StateField.define<DocIdentity>({
  *  not the revision, so the change is snapshotted without invalidating agents' revisions. */
 export const payloadChanged = StateEffect.define<null>();
 
+/** The document's path/baseline changed under unsaved edits (#11: a save completed while the
+ *  user typed). Bumps the generation so the next snapshot, with the new path and baseline, orders
+ *  above one taken with the old ones. */
+export const metadataChanged = StateEffect.define<null>();
+
 const generationField = StateField.define<number>({
   create: () => 0,
-  update: (g, tr) => (tr.docChanged || tr.effects.some((e) => e.is(payloadChanged)) ? g + 1 : g),
+  update: (g, tr) => (tr.docChanged || tr.effects.some((e) => e.is(payloadChanged) || e.is(metadataChanged)) ? g + 1 : g),
 });
 
 /** Extension for `createEditorState`. Default: a fresh document (new id, revision and generation

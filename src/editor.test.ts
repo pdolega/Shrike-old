@@ -1,7 +1,8 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { EditorSelection } from "@codemirror/state";
 import { toggleBlockComment, toggleComment, undo } from "@codemirror/commands";
-import { EditorView } from "@codemirror/view";
+import { EditorView, type ViewUpdate } from "@codemirror/view";
+import { payloadChanged } from "./bridge";
 import { createEditorState, editorKeymap, getMode, setEditableEffect, toggleModeEffect } from "./editor";
 
 test("starts in requested mode", () => {
@@ -52,4 +53,19 @@ test("Mod-/ is not bound in the editor (menu owns it; CM default would insert <!
 
 test("no binding runs toggleComment or toggleBlockComment (any key would insert <!-- -->)", () => {
   expect(editorKeymap.some((b) => b.run === toggleComment || b.run === toggleBlockComment)).toBe(false);
+});
+
+test("the installed update listener calls onDocChanged on persisted changes only", () => {
+  const changed = vi.fn();
+  const run = (startState: ReturnType<typeof createEditorState>, state: ReturnType<typeof createEditorState>) => {
+    for (const listener of state.facet(EditorView.updateListener)) listener({ startState, state } as ViewUpdate);
+  };
+  const s0 = createEditorState("", "source", changed);
+  run(s0, s0.update({ changes: { from: 0, insert: "draft" } }).state);
+  expect(changed).toHaveBeenCalledOnce();
+  run(s0, s0.update({ effects: payloadChanged.of(null) }).state);
+  expect(changed).toHaveBeenCalledTimes(2);
+  run(s0, s0.update({ selection: { anchor: 0 } }).state);
+  run(s0, s0.update({ effects: toggleModeEffect(s0) }).state);
+  expect(changed).toHaveBeenCalledTimes(2);
 });

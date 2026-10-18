@@ -1,7 +1,7 @@
 import { describe, expect, test, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import type { EditorState } from "@codemirror/state";
+import type { EditorState, TransactionSpec } from "@codemirror/state";
 import { undo } from "@codemirror/commands";
 import { getIdentity } from "./bridge";
 import { DocumentController, displayName, type ExternalChoice, type Host, type Recovery, type SaveChoice } from "./controller";
@@ -67,6 +67,7 @@ function setup(opts: Opts = {}) {
   const editor = {
     getState: () => state,
     setState: (s: EditorState) => void (state = s),
+    dispatch: (spec: TransactionSpec) => void (state = state.update(spec).state),
     setEditable: (on: boolean) => void (editable = on),
   };
   const c = new DocumentController(host, editor, () => {}, opts.recovery);

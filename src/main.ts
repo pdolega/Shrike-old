@@ -87,6 +87,7 @@ async function boot() {
       {
         getState: () => ev.state,
         setState: (s) => ev.setState(s),
+        dispatch: (spec) => ev.dispatch(spec),
         setEditable: (on) => ev.dispatch({ effects: setEditableEffect(on) }),
       },
       // Both O(1) timers: neither reads the state nor calls Rust on the keystroke path.

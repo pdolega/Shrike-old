@@ -17,8 +17,9 @@
 //! own lookup used only by the image loader (after containment and symlink checks); [`Grants::check`]
 //! must never consult it, so a folder approval never lets `read_file` read files in that folder.
 //!
-//! Recovery snapshots (#11) don't go through this table: `recovery.rs` only ever touches
-//! `<app_data_dir>/recovery/<document id>.json`, with the id restricted to a file-name-safe token.
+//! Recovery storage (#11): a narrow rule beside the file map, [`recovery_file`] — only
+//! `<recovery dir>/<document id>.json`, the id a file-name-safe token. `recovery.rs` touches no
+//! other path (plus its own temp files in that dir) and keeps the ordering and persistence.
 
 use std::collections::HashMap;
 use std::fs;
@@ -90,17 +91,16 @@ impl Grants {
         self.table().files.contains_key(path)
     }
 
-    /// Grant a recovered document's path (#11) and return its document path: canonical, or as
-    /// given if it can't be resolved now (folder moved) — then that spelling is granted, so a save
-    /// reports the real error ("may have been moved") and works again if the folder comes back.
+    /// Grant a recovered document's path (#11) — the canonical path stored in its snapshot — and
+    /// return it unchanged. Only that exact key is granted: if the path no longer resolves to
+    /// itself (a symlink swapped in between runs, a folder moved), the grant never follows it, and
+    /// a save reports the mismatch ("no access" / "may have been moved") instead of writing
+    /// elsewhere; it works again if the original comes back.
     pub fn grant_recovered(&self, path: &str) -> String {
-        match self.grant(Path::new(path)) {
-            Ok(p) => p.to_string_lossy().into_owned(),
-            Err(_) => {
-                self.table().files.insert(PathBuf::from(path), Access::READ_WRITE);
-                path.to_owned()
-            }
-        }
+        // Every check re-canonicalizes the requested path and looks the result up, so the raw key
+        // matches only while `path` still resolves to itself.
+        self.table().files.insert(PathBuf::from(path), Access::READ_WRITE);
+        path.to_owned()
     }
 
     /// Test hook: key `path` exactly as given (as a grant made before the file existed would).
@@ -203,6 +203,17 @@ pub fn resolve(path: &Path) -> io::Result<PathBuf> {
             Ok(fs::canonicalize(parent_dir(path))?.join(name))
         }
     }
+}
+
+/// The only file recovery may touch for document `id` (#11): `<dir>/<id>.json`. Ids are UUIDs
+/// (bridge.ts); anything that isn't a plain file-name-safe token is refused, so the webview can't
+/// name a file outside the recovery dir.
+pub fn recovery_file(dir: &Path, id: &str) -> Result<PathBuf, String> {
+    let ok = (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if !ok {
+        return Err(format!("Invalid document id {id:?}."));
+    }
+    Ok(dir.join(format!("{id}.json")))
 }
 
 /// The folder `path` lives in ("." for a bare file name).
@@ -469,5 +480,45 @@ pub(crate) mod tests {
         let other = fs::metadata(dir.as_path()).unwrap();
         g.grant_written(&key, (other.dev(), other.ino()));
         assert!(g.check(&on_disk, Op::Read).is_err());
+    }
+
+    #[test]
+    fn recovery_file_is_only_an_id_json_in_the_dir() {
+        let d = Path::new("/r");
+        assert_eq!(recovery_file(d, "0b9e2b4c-6d1f-4c8e").unwrap(), Path::new("/r/0b9e2b4c-6d1f-4c8e.json"));
+        for id in ["", "..", "../x", "a/b", "a.json", "a b", "é", &"a".repeat(65)] {
+            assert!(recovery_file(d, id).is_err(), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn recovered_path_with_a_symlink_swapped_in_is_not_followed() {
+        let (_t, d) = dir();
+        let a = d.join("a.md");
+        let other = d.join("other.md");
+        fs::write(&a, "doc").unwrap();
+        fs::write(&other, "someone else's").unwrap();
+        fs::remove_file(&a).unwrap();
+        symlink(&other, &a).unwrap(); // between runs
+        let g = Grants::default();
+        assert_eq!(g.grant_recovered(&a.to_string_lossy()), a.to_string_lossy());
+        assert!(g.check(&a, Op::Write).is_err(), "resolves to other.md: not granted");
+        assert!(g.check(&other, Op::Write).is_err());
+        assert!(write_granted(&g, &a, "mine").is_err());
+        assert_eq!(fs::read_to_string(&other).unwrap(), "someone else's");
+        // The original back: the grant applies again.
+        fs::remove_file(&a).unwrap();
+        fs::write(&a, "doc").unwrap();
+        assert!(g.check(&a, Op::Write).is_ok());
+    }
+
+    #[test]
+    fn recovered_path_that_still_resolves_to_itself_is_granted() {
+        let (_t, d) = dir();
+        let a = d.join("a.md");
+        fs::write(&a, "doc").unwrap();
+        let g = Grants::default();
+        g.grant_recovered(&a.to_string_lossy());
+        assert_eq!(read_granted(&g, &a).unwrap(), "doc");
     }
 }

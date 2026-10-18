@@ -37,7 +37,13 @@ export class Autosave {
   /** Ticks run one at a time; each reads the state when it starts. */
   private fire = (): void => {
     this.timer = undefined;
-    this.chain = this.chain.then(() => this.tick()).catch((e) => console.error("Shrike: recovery snapshot failed", e));
+    this.chain = this.chain
+      .then(() => this.tick())
+      .catch((e) => {
+        console.error("Shrike: recovery snapshot failed", e);
+        // Retry while dirty: one transient failure must not leave an idle document unprotected.
+        if (this.doc.isDirty()) this.changed();
+      });
   };
 
   /** Dirty: commit a snapshot. Clean again (undo back to the saved text): drop it. */
