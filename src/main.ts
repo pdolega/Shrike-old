@@ -6,14 +6,11 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { message } from "@tauri-apps/plugin-dialog";
 import { DocumentController, type Host, type SaveChoice } from "./controller";
 import { setEditableEffect, toggleModeEffect } from "./editor";
+import { fileHost } from "./host";
 
 function makeHost(setTitle: (t: string) => void): Host {
   return {
-    readFile: (path) => invoke<string>("read_file", { path }),
-    writeFile: (path, contents) => invoke<string>("write_file", { path, contents }),
-    // Shown by Rust, which records the file grant; read_file/write_file reject ungranted paths.
-    pickOpenPath: () => invoke<string | null>("pick_open_path"),
-    pickSavePath: (suggested) => invoke<string | null>("pick_save_path", { suggested }),
+    ...fileHost(invoke),
     askSaveChanges: async (name): Promise<SaveChoice> => {
       const r = await message(`Do you want to save the changes you made to “${name}”?`, {
         title: "Shrike",
