@@ -1,8 +1,9 @@
 import type { Persisted } from "./bridge";
 import type { Recovery, Snapshot } from "./controller";
 
-/** recovery.rs: `stale` = dropped (at or below the id's high-water or the snapshot on disk). */
-export type Committed = "written" | "stale";
+/** recovery.rs: `stale` = dropped (at or below the id's high-water or the snapshot on disk);
+ *  `unavailable` = another Shrike process holds the recovery folder, so this one keeps none. */
+export type Committed = "written" | "stale" | "unavailable";
 
 export interface SnapshotStore extends Recovery {
   commit(snapshot: Snapshot): Promise<Committed>;
@@ -21,6 +22,7 @@ export const SNAPSHOT_INTERVAL_MS = 2000;
 export class Autosave {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private chain: Promise<void> = Promise.resolve();
+  private warned = false;
 
   constructor(
     private store: SnapshotStore,
@@ -49,7 +51,10 @@ export class Autosave {
   /** Dirty: commit a snapshot. Clean again (undo back to the saved text): drop it. */
   private async tick(): Promise<void> {
     if (this.doc.isDirty()) {
-      await this.store.commit(this.doc.snapshot());
+      if ((await this.store.commit(this.doc.snapshot())) === "unavailable" && !this.warned) {
+        this.warned = true;
+        console.warn("Shrike: another Shrike is running; this window keeps no crash-recovery snapshots");
+      }
     } else {
       const { id, generation } = this.doc.persisted();
       await this.store.discard(id, generation);

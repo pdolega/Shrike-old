@@ -143,7 +143,7 @@ pub fn run() {
         .expect("error while building Shrike");
 
     app.manage(NativeHandle(Box::new(terminate::AppNative::new(app.handle().clone()))));
-    app.manage(recovery::store_for(app.handle()));
+    app.manage(recovery::Store::new(recovery::store_dir_for(app.handle())));
     #[cfg(target_os = "macos")]
     {
         let handle = app.handle().clone();
@@ -284,18 +284,17 @@ mod tests {
 
     #[test]
     fn recovery_store_lives_in_the_app_support_dir() {
+        // Only the path: building the Store would take the lock in the real Application Support.
         let app = mock_builder().build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
-        app.manage(recovery::store_for(app.handle()));
-        let ipc = ipc_test::invoke(
-            mock_builder().manage(Grants::default()).manage(recovery::Store::new(None)),
-            "recovery_discard",
-            serde_json::json!({ "id": "x", "highWater": 0 }),
-        );
-        assert!(ipc.unwrap_err().to_string().contains("unavailable"));
-        assert_eq!(
-            recovery::store_dir(&app.state::<recovery::Store>()),
-            Some(app.path().app_data_dir().unwrap().join("recovery")).as_deref()
-        );
+        assert_eq!(recovery::store_dir_for(app.handle()), Some(app.path().app_data_dir().unwrap().join("recovery")));
+        // No dir: nothing is kept, nothing fails.
+        let store = || mock_builder().manage(Grants::default()).manage(recovery::Store::new(None));
+        let discard = ipc_test::invoke(store(), "recovery_discard", serde_json::json!({ "id": "x", "highWater": 0 }));
+        assert_eq!(discard.unwrap(), serde_json::Value::Null);
+        let snapshot = serde_json::json!({ "id": "x", "generation": 1, "revision": 1, "text": "",
+            "format": { "bom": false, "eol": "\n", "mixed": false }, "path": null, "baseline": null });
+        let commit = ipc_test::invoke(store(), "recovery_commit", serde_json::json!({ "snapshot": snapshot }));
+        assert_eq!(commit.unwrap(), "unavailable");
     }
 
     /// App with the quit state, a fake native side, and (if `pending`) terminate request 1 waiting.
