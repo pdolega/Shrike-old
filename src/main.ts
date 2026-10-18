@@ -7,6 +7,7 @@ import { message } from "@tauri-apps/plugin-dialog";
 import { DocumentController, type Host, type SaveChoice } from "./controller";
 import { setEditableEffect, toggleModeEffect } from "./editor";
 import { fileHost } from "./host";
+import { quitter } from "./quit";
 
 function makeHost(setTitle: (t: string) => void): Host {
   return {
@@ -75,7 +76,7 @@ async function boot() {
       scheduleTitle,
     );
 
-    const quit = () => controller.closeAndQuit(() => invoke<void>("quit_app"));
+    const quit = quitter(controller.closeAndQuit, invoke);
 
     const actions: Record<string, () => Promise<unknown> | void> = {
       new: () => controller.newDocument(),
