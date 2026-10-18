@@ -6,23 +6,29 @@ function setup() {
   return { backend, host: fileHost(backend as unknown as Invoke) };
 }
 
-test("writeFile forwards path + contents and resolves to the path write_file returns", async () => {
+test("writeFile forwards path + contents + baseline and resolves to what write_file returns", async () => {
   const { backend, host } = setup();
-  backend.mockResolvedValueOnce("/d/real.md");
-  await expect(host.writeFile("/d/notes.md", "new")).resolves.toBe("/d/real.md");
-  expect(backend).toHaveBeenCalledExactlyOnceWith("write_file", { path: "/d/notes.md", contents: "new" });
+  const saved = { status: "saved", path: "/d/real.md", baseline: "b2" };
+  backend.mockResolvedValueOnce(saved);
+  await expect(host.writeFile("/d/notes.md", "new", "b1")).resolves.toEqual(saved);
+  expect(backend).toHaveBeenCalledExactlyOnceWith("write_file", { path: "/d/notes.md", contents: "new", baseline: "b1" });
+  backend.mockResolvedValueOnce({ status: "changed" });
+  await expect(host.writeFile("/d/notes.md", "new", "b1")).resolves.toEqual({ status: "changed" });
+  backend.mockResolvedValueOnce(saved);
+  await host.writeFile("/d/notes.md", "new", null);
+  expect(backend).toHaveBeenLastCalledWith("write_file", { path: "/d/notes.md", contents: "new", baseline: null });
 });
 
 test("writeFile rejects when write_file rejects (never resolves as saved)", async () => {
   const { backend, host } = setup();
   backend.mockRejectedValueOnce("Could not save /d/notes.md: disk full");
-  await expect(host.writeFile("/d/notes.md", "new")).rejects.toBe("Could not save /d/notes.md: disk full");
+  await expect(host.writeFile("/d/notes.md", "new", null)).rejects.toBe("Could not save /d/notes.md: disk full");
 });
 
 test("readFile forwards the path and passes text and errors through", async () => {
   const { backend, host } = setup();
-  backend.mockResolvedValueOnce("# hi\n");
-  await expect(host.readFile("/d/a.md")).resolves.toBe("# hi\n");
+  backend.mockResolvedValueOnce({ text: "# hi\n", baseline: "b" });
+  await expect(host.readFile("/d/a.md")).resolves.toEqual({ text: "# hi\n", baseline: "b" });
   expect(backend).toHaveBeenLastCalledWith("read_file", { path: "/d/a.md" });
   backend.mockRejectedValueOnce("Shrike has no access to /etc/passwd.");
   await expect(host.readFile("/etc/passwd")).rejects.toBe("Shrike has no access to /etc/passwd.");

@@ -4,7 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { message } from "@tauri-apps/plugin-dialog";
-import { DocumentController, type Host, type SaveChoice } from "./controller";
+import { DocumentController, type ExternalChoice, type Host, type SaveChoice } from "./controller";
 import { setEditableEffect, toggleModeEffect } from "./editor";
 import { fileHost } from "./host";
 import { quitter } from "./quit";
@@ -19,6 +19,15 @@ function makeHost(setTitle: (t: string) => void): Host {
         buttons: { yes: "Save", no: "Don't Save", cancel: "Cancel" },
       });
       return r === "Save" ? "save" : r === "Don't Save" ? "discard" : "cancel";
+    },
+    // Cancel first: NSAlert's default (Return) button, and Escape as well (its title is "Cancel").
+    askExternalChange: async (name, change): Promise<ExternalChoice> => {
+      const what = change === "deleted" ? "was deleted or moved" : "was changed by another application";
+      const r = await message(
+        `“${name}” ${what} since you opened or last saved it.\n\nOverwrite replaces it with your version. Reload discards your changes and opens the file as it is now.`,
+        { title: "Shrike", kind: "warning", buttons: { yes: "Cancel", no: "Reload", cancel: "Overwrite" } },
+      );
+      return r === "Overwrite" ? "overwrite" : r === "Reload" ? "reload" : "cancel";
     },
     showError: async (title, msg) => void (await message(msg, { title, kind: "error" })),
     setTitle,

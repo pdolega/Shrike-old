@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
 use tauri::{AppHandle, Manager, Runtime, Window};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 
@@ -12,11 +13,54 @@ fn decode(bytes: Vec<u8>, path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8 text.", path.display()))
 }
 
+/// The file's identity and modification state, (device, inode, mtime in ns, size), recorded when
+/// we read or wrote it. Opaque to the frontend, which hands it back with the next save of that
+/// path; a string because inode and mtime-in-ns don't fit a JS number.
+fn baseline(m: &fs::Metadata) -> String {
+    format!("{}:{}:{}.{:09}:{}", m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.size())
+}
+
+/// A text file as read, with the baseline its next save is checked against.
+#[derive(Serialize, Debug)]
+pub struct Loaded {
+    pub text: String,
+    pub baseline: String,
+}
+
+/// Why a checked save didn't write: the file at the target no longer matches the baseline.
+#[derive(Serialize, Debug, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum Conflict {
+    Changed,
+    Deleted,
+}
+
+/// What a save did. `Saved`: the document's new path and its baseline.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum Written {
+    Saved { path: PathBuf, baseline: String },
+    Changed,
+    Deleted,
+}
+
+/// Compare the directory entry at `target` (not following a symlink: one swapped in is a change)
+/// with `expected`.
+fn conflict(target: &Path, expected: &str) -> std::io::Result<Option<Conflict>> {
+    match fs::symlink_metadata(target) {
+        Ok(m) => Ok((baseline(&m) != expected).then_some(Conflict::Changed)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(Conflict::Deleted)),
+        Err(e) => Err(e),
+    }
+}
+
 /// Atomic write to exactly `target`, resolving nothing: unique temp file in its directory, fsync,
 /// rename over it, keeping its permissions. The rename replaces whatever directory entry is there
-/// (a symlink swapped in after the check is replaced, never followed). Returns the written file's
-/// identity.
-fn write_at(target: &Path, contents: &str) -> Result<FileId, String> {
+/// (a symlink swapped in after the check is replaced, never followed). With `expected`, the entry
+/// at `target` is compared with that baseline just before the rename, and a mismatch writes
+/// nothing. Returns the written file's identity and baseline (of the renamed file itself, so our
+/// own save never looks like an external change).
+fn write_at(target: &Path, contents: &str, expected: Option<&str>) -> Result<Result<(FileId, String), Conflict>, String> {
     let fail = |e: std::io::Error| format!("Could not save {}: {e}", target.display());
     let existing = fs::symlink_metadata(target).ok();
     // Rename only needs a writable folder, so respect the file's own read-only bit explicitly.
@@ -37,15 +81,21 @@ fn write_at(target: &Path, contents: &str) -> Result<FileId, String> {
         }
     };
     tmp.as_file().set_permissions(perms).map_err(fail)?;
-    let meta = tmp.as_file().metadata().map_err(fail)?;
-    tmp.persist(target).map_err(|e| fail(e.error))?;
-    Ok((meta.dev(), meta.ino()))
+    if let Some(expected) = expected {
+        if let Some(c) = conflict(target, expected).map_err(fail)? {
+            return Ok(Err(c)); // the temp file is removed on drop
+        }
+    }
+    let file = tmp.persist(target).map_err(|e| fail(e.error))?;
+    let meta = file.metadata().map_err(fail)?;
+    Ok(Ok(((meta.dev(), meta.ino()), baseline(&meta))))
 }
 
 /// Read the file the check saw: open without following a final symlink and require the same
 /// (device, inode) as at check time, then read from that descriptor. Residual (out of scope): a
 /// same-uid process swapping a *parent directory* between check and open; the webview can't.
-pub fn read_checked(c: &Checked) -> Result<String, String> {
+/// The baseline is taken before reading, so a write racing the read makes the next save prompt.
+pub fn read_checked(c: &Checked) -> Result<Loaded, String> {
     let shown = c.path.display();
     let fail = |e: std::io::Error| format!("Could not read {shown}: {e}");
     let changed = || format!("Could not read {shown}: the file changed while opening it.");
@@ -60,39 +110,65 @@ pub fn read_checked(c: &Checked) -> Result<String, String> {
     }
     let mut bytes = Vec::new();
     f.read_to_end(&mut bytes).map_err(fail)?;
-    decode(bytes, &c.path)
+    Ok(Loaded { text: decode(bytes, &c.path)?, baseline: baseline(&meta) })
 }
 
 /// Write the checked canonical path itself (no re-resolution), so a target swapped for a symlink
 /// after the check gets replaced and the symlink's (ungranted) target is never written.
-pub fn write_checked(c: &Checked, contents: &str) -> Result<FileId, String> {
-    write_at(&c.path, contents)
+pub fn write_checked(c: &Checked, contents: &str, expected: Option<&str>) -> Result<Result<(FileId, String), Conflict>, String> {
+    write_at(&c.path, contents, expected)
 }
 
 /// Read `path` if granted. The grant lock is released before any I/O.
-pub fn read_granted(grants: &Grants, path: &Path) -> Result<String, String> {
+pub fn load_granted(grants: &Grants, path: &Path) -> Result<Loaded, String> {
     read_checked(&grants.check(path, Op::Read)?)
 }
 
-/// Write `path` if granted; returns the document's new path, `realpath` of the written file
-/// (saving onto a symlink yields its target).
-pub fn write_granted(grants: &Grants, path: &Path, contents: &str) -> Result<PathBuf, String> {
+/// Write `path` if granted, unless `expected` is given and the file there no longer matches it.
+/// Saved: the document's new path, `realpath` of the written file (saving onto a symlink yields
+/// its target), and its baseline.
+pub fn save_granted(grants: &Grants, path: &Path, contents: &str, expected: Option<&str>) -> Result<Written, String> {
     let checked = grants.check(path, Op::Write)?;
-    let written = write_checked(&checked, contents)?;
-    Ok(grants.grant_written(&checked.path, written))
+    Ok(match write_checked(&checked, contents, expected)? {
+        Ok((id, baseline)) => Written::Saved { path: grants.grant_written(&checked.path, id), baseline },
+        Err(Conflict::Changed) => Written::Changed,
+        Err(Conflict::Deleted) => Written::Deleted,
+    })
+}
+
+/// Test shorthand: [`load_granted`]'s text.
+#[cfg(test)]
+pub fn read_granted(grants: &Grants, path: &Path) -> Result<String, String> {
+    load_granted(grants, path).map(|l| l.text)
+}
+
+/// Test shorthand: unchecked [`save_granted`], returning the document's new path.
+#[cfg(test)]
+pub fn write_granted(grants: &Grants, path: &Path, contents: &str) -> Result<PathBuf, String> {
+    match save_granted(grants, path, contents, None)? {
+        Written::Saved { path, .. } => Ok(path),
+        other => panic!("unchecked save reported {other:?}"),
+    }
 }
 
 #[tauri::command]
-pub async fn read_file<R: Runtime>(app: AppHandle<R>, path: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || read_granted(&app.state::<Grants>(), Path::new(&path)))
+pub async fn read_file<R: Runtime>(app: AppHandle<R>, path: String) -> Result<Loaded, String> {
+    tauri::async_runtime::spawn_blocking(move || load_granted(&app.state::<Grants>(), Path::new(&path)))
         .await
         .map_err(|e| format!("Could not read file: {e}"))?
 }
 
+/// `baseline`: what the frontend last read or wrote at `path`, when saving to that same path;
+/// null (Save As elsewhere, Untitled, or Overwrite chosen at the prompt) writes unchecked.
 #[tauri::command]
-pub async fn write_file<R: Runtime>(app: AppHandle<R>, path: String, contents: String) -> Result<String, String> {
+pub async fn write_file<R: Runtime>(
+    app: AppHandle<R>,
+    path: String,
+    contents: String,
+    baseline: Option<String>,
+) -> Result<Written, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        write_granted(&app.state::<Grants>(), Path::new(&path), &contents).map(|p| p.to_string_lossy().into_owned())
+        save_granted(&app.state::<Grants>(), Path::new(&path), &contents, baseline.as_deref())
     })
     .await
     .map_err(|e| format!("Could not save file: {e}"))?
@@ -196,7 +272,7 @@ mod tests {
     fn write_into_missing_dir_fails() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("gone/x.md");
-        let err = write_at(&p, "x").unwrap_err();
+        let err = write_at(&p, "x", None).unwrap_err();
         assert!(err.contains("Could not save"), "{err}");
         assert!(!dir.path().join("gone").exists());
     }
@@ -327,10 +403,122 @@ mod tests {
         fs::write(&secret, "secret").unwrap();
         let checked = granting(&granted).check(&granted, Op::Write).unwrap();
         swap_to_symlink(&granted, &secret);
-        write_checked(&checked, "new").unwrap();
+        write_checked(&checked, "new", None).unwrap().unwrap();
         assert_eq!(fs::read_to_string(&secret).unwrap(), "secret");
         assert!(!fs::symlink_metadata(&granted).unwrap().file_type().is_symlink());
         assert_eq!(fs::read_to_string(&granted).unwrap(), "new");
+    }
+
+    // --- External-change check (#10). ---
+
+    /// `p` with `text`, granted; returns the grants and the baseline of reading it.
+    fn loaded(p: &Path, text: &str) -> (Grants, String) {
+        fs::write(p, text).unwrap();
+        let g = granting(p);
+        let b = load_granted(&g, p).unwrap().baseline;
+        (g, b)
+    }
+
+    fn saved_baseline(w: Written) -> String {
+        match w {
+            Written::Saved { baseline, .. } => baseline,
+            other => panic!("not saved: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unchanged_file_saves_against_its_baseline() {
+        let (_d, dir) = dir();
+        let p = dir.join("a.md");
+        let (g, b) = loaded(&p, "old");
+        let b2 = saved_baseline(save_granted(&g, &p, "new", Some(&b)).unwrap());
+        assert_eq!(fs::read_to_string(&p).unwrap(), "new");
+        assert_eq!(b2, baseline(&fs::metadata(&p).unwrap()), "refreshed from the renamed file");
+        assert_ne!(b2, b);
+        // Our own save doesn't trip the next one.
+        saved_baseline(save_granted(&g, &p, "newer", Some(&b2)).unwrap());
+        assert_eq!(fs::read_to_string(&p).unwrap(), "newer");
+    }
+
+    #[test]
+    fn modified_file_is_a_conflict_and_not_written() {
+        let (_d, dir) = dir();
+        let p = dir.join("a.md");
+        let (g, b) = loaded(&p, "old");
+        // Same size, in place (same inode): only the mtime tells.
+        let f = OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+        drop(f);
+        assert_eq!(save_granted(&g, &p, "new", Some(&b)).unwrap(), Written::Changed);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "old");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "temp file removed");
+    }
+
+    #[test]
+    fn size_change_alone_is_a_conflict() {
+        let (_d, dir) = dir();
+        let p = dir.join("a.md");
+        let (g, b) = loaded(&p, "old");
+        let mtime = fs::metadata(&p).unwrap().modified().unwrap();
+        let f = OpenOptions::new().append(true).open(&p).unwrap();
+        (&f).write_all(b"+").unwrap();
+        f.set_modified(mtime).unwrap(); // same inode, same mtime: only the size differs
+        drop(f);
+        assert_eq!(save_granted(&g, &p, "new", Some(&b)).unwrap(), Written::Changed);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "old+");
+    }
+
+    #[test]
+    fn replaced_by_rename_is_a_conflict_even_with_same_mtime_and_size() {
+        let (_d, dir) = dir();
+        let p = dir.join("a.md");
+        let (g, b) = loaded(&p, "old");
+        let mtime = fs::metadata(&p).unwrap().modified().unwrap();
+        let other = dir.join("other.md");
+        fs::write(&other, "OLD").unwrap();
+        fs::File::options().write(true).open(&other).unwrap().set_modified(mtime).unwrap();
+        fs::rename(&other, &p).unwrap(); // what git / an atomic-saving editor does
+        assert_eq!(save_granted(&g, &p, "new", Some(&b)).unwrap(), Written::Changed);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "OLD");
+    }
+
+    #[test]
+    fn deleted_file_is_a_conflict_and_not_recreated() {
+        let (_d, dir) = dir();
+        let p = dir.join("a.md");
+        let (g, b) = loaded(&p, "old");
+        fs::remove_file(&p).unwrap();
+        assert_eq!(save_granted(&g, &p, "new", Some(&b)).unwrap(), Written::Deleted);
+        assert!(!p.exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "temp file removed");
+        // Overwrite = unchecked: recreates it.
+        saved_baseline(save_granted(&g, &p, "new", None).unwrap());
+        assert_eq!(fs::read_to_string(&p).unwrap(), "new");
+    }
+
+    #[test]
+    fn symlink_swapped_in_is_a_conflict() {
+        let (_d, dir) = dir();
+        let p = dir.join("a.md");
+        let secret = dir.join("secret.md");
+        fs::write(&secret, "secret").unwrap();
+        let (g, b) = loaded(&p, "old");
+        let checked = g.check(&p, Op::Write).unwrap();
+        swap_to_symlink(&p, &secret);
+        assert_eq!(write_checked(&checked, "new", Some(&b)).unwrap(), Err(Conflict::Changed));
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "secret");
+    }
+
+    #[test]
+    fn unchecked_save_ignores_external_changes() {
+        // Save As onto another file, or Overwrite: no baseline, just write.
+        let (_d, dir) = dir();
+        let p = dir.join("a.md");
+        let (g, _) = loaded(&p, "old");
+        fs::write(&p, "external").unwrap();
+        let b = saved_baseline(save_granted(&g, &p, "new", None).unwrap());
+        assert_eq!(fs::read_to_string(&p).unwrap(), "new");
+        assert_eq!(b, baseline(&fs::metadata(&p).unwrap()));
     }
 
     // --- The real commands, over Tauri's mock IPC, with the app's own handler table. ---
@@ -347,7 +535,8 @@ mod tests {
         let err = invoke(Grants::default(), "read_file", serde_json::json!({ "path": p })).unwrap_err();
         assert!(err.to_string().contains("no access"), "{err}");
         let ok = invoke(granting(&p), "read_file", serde_json::json!({ "path": p })).unwrap();
-        assert_eq!(ok, "secret");
+        assert_eq!(ok["text"], "secret");
+        assert_eq!(ok["baseline"], baseline(&fs::metadata(&p).unwrap()));
     }
 
     #[test]
@@ -362,8 +551,29 @@ mod tests {
         assert!(err.to_string().contains("no access"), "{err}");
         assert_eq!(fs::read_to_string(&real).unwrap(), "old");
         let ok = invoke(granting(&link), "write_file", body).unwrap();
-        assert_eq!(ok, real.to_string_lossy().as_ref());
+        assert_eq!(ok["status"], "saved");
+        assert_eq!(ok["path"], real.to_string_lossy().as_ref());
+        assert_eq!(ok["baseline"], baseline(&fs::metadata(&real).unwrap()));
         assert_eq!(fs::read_to_string(&real).unwrap(), "new");
+    }
+
+    #[test]
+    fn write_file_command_checks_the_baseline_it_is_given() {
+        let (_d, dir) = dir();
+        let p = dir.join("a.md");
+        fs::write(&p, "old").unwrap();
+        let g = granting(&p);
+        let read = invoke(granting(&p), "read_file", serde_json::json!({ "path": p })).unwrap();
+        fs::write(&p, "external, longer").unwrap();
+        let body = serde_json::json!({ "path": p, "contents": "mine", "baseline": read["baseline"] });
+        let res = invoke(g, "write_file", body).unwrap();
+        assert_eq!(res, serde_json::json!({ "status": "changed" }));
+        assert_eq!(fs::read_to_string(&p).unwrap(), "external, longer");
+        fs::remove_file(&p).unwrap();
+        let body = serde_json::json!({ "path": p, "contents": "mine", "baseline": read["baseline"] });
+        let res = invoke(granting(&p), "write_file", body).unwrap();
+        assert_eq!(res, serde_json::json!({ "status": "deleted" }));
+        assert!(!p.exists());
     }
 
     #[test]

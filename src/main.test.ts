@@ -49,15 +49,30 @@ beforeAll(async () => {
   }
 });
 
-test("production Host forwards write_file's canonical path", async () => {
-  probe.invoke.mockResolvedValueOnce("/d/real.md");
-  await expect(probe.host!.writeFile("/d/notes.md", "new")).resolves.toBe("/d/real.md");
-  expect(probe.invoke).toHaveBeenLastCalledWith("write_file", { path: "/d/notes.md", contents: "new" });
+test("production Host forwards write_file's canonical path and baseline", async () => {
+  const saved = { status: "saved", path: "/d/real.md", baseline: "b2" };
+  probe.invoke.mockResolvedValueOnce(saved);
+  await expect(probe.host!.writeFile("/d/notes.md", "new", "b1")).resolves.toEqual(saved);
+  expect(probe.invoke).toHaveBeenLastCalledWith("write_file", { path: "/d/notes.md", contents: "new", baseline: "b1" });
 });
 
 test("production Host propagates write_file failure", async () => {
   probe.invoke.mockRejectedValueOnce("Could not save /d/notes.md: disk full");
-  await expect(probe.host!.writeFile("/d/notes.md", "new")).rejects.toBe("Could not save /d/notes.md: disk full");
+  await expect(probe.host!.writeFile("/d/notes.md", "new", null)).rejects.toBe("Could not save /d/notes.md: disk full");
+});
+
+test("external-change prompt: Cancel is the default (first) button; labels map to choices", async () => {
+  const message = vi.mocked((await import("@tauri-apps/plugin-dialog")).message) as unknown as ReturnType<typeof vi.fn>;
+  for (const [label, choice] of [["Overwrite", "overwrite"], ["Reload", "reload"], ["Cancel", "cancel"], [undefined, "cancel"]]) {
+    message.mockResolvedValueOnce(label);
+    await expect(probe.host!.askExternalChange("a.md", "deleted")).resolves.toBe(choice);
+  }
+  const [text, opts] = message.mock.lastCall!;
+  expect(text).toContain("“a.md” was deleted");
+  expect(opts.buttons).toEqual({ yes: "Cancel", no: "Reload", cancel: "Overwrite" });
+  message.mockResolvedValueOnce("Cancel");
+  await probe.host!.askExternalChange("a.md", "changed");
+  expect(message.mock.lastCall![0]).toContain("was changed by another application");
 });
 
 test("menu quit runs the guard; cancel replies quit_cancelled, approval invokes quit_app", async () => {
