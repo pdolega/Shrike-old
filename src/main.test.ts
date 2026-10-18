@@ -68,7 +68,7 @@ test("menu quit runs the guard; cancel replies quit_cancelled, approval invokes 
   probe.invoke.mockClear();
   probe.closeAndQuit.mockImplementationOnce(async (exit) => (await exit(), true));
   probe.listeners.menu({ payload: "quit" });
-  await vi.waitFor(() => expect(probe.invoke).toHaveBeenCalledWith("quit_app", { request: null }));
+  await vi.waitFor(() => expect(probe.invoke).toHaveBeenCalledWith("quit_app"));
   expect(probe.invoke).not.toHaveBeenCalledWith("quit_cancelled", expect.anything());
 });
 

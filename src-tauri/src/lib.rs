@@ -23,13 +23,12 @@ fn take_initial_file(state: tauri::State<InitialFile>) -> Option<String> {
     state.0.lock().unwrap().take()
 }
 
-/// The frontend approved quitting. `request`: the Dock/logout/AppleScript terminate request the
-/// guard answered (None for ⌘Q / close button). That request gets its YES reply (AppKit then
-/// terminates); otherwise exit.
+/// The frontend approved quitting. A waiting Dock/logout/AppleScript terminate request gets its
+/// YES reply (AppKit then terminates); otherwise exit.
 #[tauri::command]
-fn quit_app(quitting: tauri::State<Quitting>, guard: tauri::State<TerminateGuard>, native: tauri::State<NativeHandle>, request: Option<u64>) {
+fn quit_app(quitting: tauri::State<Quitting>, guard: tauri::State<TerminateGuard>, native: tauri::State<NativeHandle>) {
     quitting.0.store(true, Ordering::SeqCst);
-    guard.approve(request, &*native.0);
+    guard.approve(&*native.0);
 }
 
 /// The frontend's quit guard was cancelled or failed: terminate request `request`, if still
@@ -106,14 +105,13 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Shrike");
 
-    app.manage(NativeHandle(Box::new(terminate::AppNative(app.handle().clone()))));
+    app.manage(NativeHandle(Box::new(terminate::AppNative::new(app.handle().clone()))));
     #[cfg(target_os = "macos")]
     {
         let handle = app.handle().clone();
         terminate::macos::install(move || {
-            let approved = handle.state::<Quitting>().0.load(Ordering::SeqCst);
             let has_window = !handle.webview_windows().is_empty();
-            handle.state::<TerminateGuard>().should_terminate(approved, has_window, &*handle.state::<NativeHandle>().0)
+            handle.state::<TerminateGuard>().should_terminate(has_window, &*handle.state::<NativeHandle>().0)
         });
     }
 
@@ -243,7 +241,7 @@ mod tests {
         let guard = TerminateGuard::default();
         guard.set_ready();
         if pending {
-            assert_eq!(guard.should_terminate(false, true, &fake), terminate::Decision::Later);
+            assert_eq!(guard.should_terminate(true, &fake), terminate::Decision::Later);
         }
         let builder = mock_builder()
             .manage(Quitting(AtomicBool::new(false)))
@@ -254,10 +252,11 @@ mod tests {
 
     #[test]
     fn quit_commands_answer_the_pending_terminate_request() {
-        // Approved with the pending id: YES reply, no direct exit.
-        let (b, fake, _) = quit_app_state(true);
-        ipc_test::invoke(b, "quit_app", serde_json::json!({ "request": 1 })).unwrap();
+        // Approved while a request waits: YES reply, no direct exit; later requests terminate now.
+        let (b, fake, guard) = quit_app_state(true);
+        ipc_test::invoke(b, "quit_app", serde_json::json!({})).unwrap();
         assert_eq!(fake.calls(), ["ask 1", "reply true"]);
+        assert_eq!(guard.should_terminate(true, &fake), terminate::Decision::Now);
         // Cancelled: NO reply.
         let (b, fake, _) = quit_app_state(true);
         ipc_test::invoke(b, "quit_cancelled", serde_json::json!({ "request": 1 })).unwrap();
@@ -272,8 +271,8 @@ mod tests {
         // Readiness: before quit_guard_ready requests terminate now; after, they wait for the guard.
         let (b, fake, guard) = quit_app_state(false);
         guard.page_unloaded(&fake);
-        assert_eq!(guard.should_terminate(false, true, &fake), terminate::Decision::Now);
+        assert_eq!(guard.should_terminate(true, &fake), terminate::Decision::Now);
         ipc_test::invoke(b, "quit_guard_ready", serde_json::json!({})).unwrap();
-        assert_eq!(guard.should_terminate(false, true, &fake), terminate::Decision::Later);
+        assert_eq!(guard.should_terminate(true, &fake), terminate::Decision::Later);
     }
 }

@@ -1,8 +1,9 @@
 //! Save guard for quits that arrive as `-[NSApplication terminate:]`: Dock → Quit, logout and
 //! AppleScript `quit`. tao 0.37 has no `applicationShouldTerminate:`, so [`macos::install`] adds it
 //! to tao's app delegate. While the frontend's guard is listening it answers `NSTerminateLater`,
-//! asks the guard (event `quit-request` with a request id), and the guard's outcome (`quit_app` /
-//! `quit_cancelled` with that id) is sent back with `replyToApplicationShouldTerminate:`.
+//! asks the guard (event `quit-request` with a request id), and the guard's outcome is sent back
+//! with `replyToApplicationShouldTerminate:`: `quit_app` (approval covers whatever request is
+//! waiting) or `quit_cancelled` with that id.
 //!
 //! Boundary: dedup of repeated requests happens in `applicationShouldTerminate:`. Those requests
 //! arrive as kAEQuitApplication Apple events, for which AppKit consults the delegate again (checked
@@ -43,6 +44,8 @@ pub struct NativeHandle(pub Box<dyn Native + Send + Sync>);
 struct State {
     /// The frontend's `quit-request` listener is installed.
     ready: bool,
+    /// The guard approved quitting (`quit_app`): later requests terminate at once.
+    approved: bool,
     /// Id of the request waiting for the guard's reply.
     pending: Option<u64>,
     last_id: u64,
@@ -53,12 +56,11 @@ struct State {
 pub struct TerminateGuard(Arc<Mutex<State>>);
 
 impl TerminateGuard {
-    /// `approved`: quitting was already approved (the `Quitting` flag). `has_window`: there is a
-    /// document to guard.
-    pub fn should_terminate(&self, approved: bool, has_window: bool, native: &dyn Native) -> Decision {
+    /// `has_window`: there is a document to guard.
+    pub fn should_terminate(&self, has_window: bool, native: &dyn Native) -> Decision {
         let mut s = self.0.lock().unwrap();
         // Before the frontend listens, nothing can be dirty yet (and nobody could answer).
-        if approved || !has_window || !s.ready {
+        if s.approved || !has_window || !s.ready {
             return Decision::Now;
         }
         if s.pending.is_some() {
@@ -73,18 +75,31 @@ impl TerminateGuard {
         Decision::Later
     }
 
-    /// `quit_app`: the guard approved. Replies YES to request `request` if it is the one waiting;
-    /// otherwise (⌘Q, close button, stale id) exits directly.
-    pub fn approve(&self, request: Option<u64>, native: &dyn Native) {
-        if !self.finish(request, true, native) {
-            native.exit();
+    /// `quit_app`: the guard approved, so the document needs nothing more. A waiting request gets
+    /// YES whichever run approved (e.g. ⌘Q approved while a Dock quit arrived; AppKit then
+    /// terminates — `app.exit` couldn't, as the pump holds the run loop until a reply). With none
+    /// waiting (⌘Q, close button), exit directly. Later requests terminate at once.
+    pub fn approve(&self, native: &dyn Native) {
+        let mut s = self.0.lock().unwrap();
+        s.approved = true;
+        let pending = s.pending.take();
+        drop(s);
+        match pending {
+            Some(_) => native.reply(true),
+            None => native.exit(),
         }
     }
 
     /// `quit_cancelled`: the guard was cancelled or failed. Replies NO to `request` if it is the one
     /// waiting; a stale id (a newer request is waiting) is ignored.
     pub fn cancel(&self, request: Option<u64>, native: &dyn Native) {
-        self.finish(request, false, native);
+        let mut s = self.0.lock().unwrap();
+        if request.is_none() || s.pending != request {
+            return;
+        }
+        s.pending = None;
+        drop(s);
+        native.reply(false);
     }
 
     /// `quit_guard_ready`: the frontend's listener is installed.
@@ -103,16 +118,6 @@ impl TerminateGuard {
         }
     }
 
-    fn finish(&self, request: Option<u64>, approved: bool, native: &dyn Native) -> bool {
-        let mut s = self.0.lock().unwrap();
-        if request.is_none() || s.pending != request {
-            return false;
-        }
-        s.pending = None;
-        drop(s);
-        native.reply(approved);
-        true
-    }
 }
 
 /// Set while AppKit waits for `replyToApplicationShouldTerminate:`; the pump runs until the reply.
@@ -154,24 +159,35 @@ pub fn hooks_installable(responds: impl Fn(&CStr) -> bool) -> bool {
     !HOOK_SELECTORS.iter().any(|s| responds(s))
 }
 
-/// The production [`Native`].
-pub struct AppNative<R: tauri::Runtime>(pub tauri::AppHandle<R>);
+/// The production [`Native`]. `send_reply` delivers `replyToApplicationShouldTerminate:`
+/// ([`AppNative::new`] uses `macos::reply`; tests record it).
+pub struct AppNative<R: tauri::Runtime> {
+    app: tauri::AppHandle<R>,
+    send_reply: fn(&tauri::AppHandle<R>, bool),
+}
+
+impl<R: tauri::Runtime> AppNative<R> {
+    pub fn new(app: tauri::AppHandle<R>) -> Self {
+        #[cfg(target_os = "macos")]
+        let send_reply = macos::reply::<R>;
+        #[cfg(not(target_os = "macos"))]
+        let send_reply = |_: &tauri::AppHandle<R>, _: bool| {};
+        Self { app, send_reply }
+    }
+}
 
 impl<R: tauri::Runtime> Native for AppNative<R> {
     fn ask_guard(&self, request: u64) {
         use tauri::Emitter;
-        let _ = self.0.emit("quit-request", request);
+        let _ = self.app.emit("quit-request", request);
     }
 
     fn reply(&self, approved: bool) {
-        #[cfg(target_os = "macos")]
-        macos::reply(&self.0, approved);
-        #[cfg(not(target_os = "macos"))]
-        let _ = approved;
+        (self.send_reply)(&self.app, approved);
     }
 
     fn exit(&self) {
-        self.0.exit(0);
+        self.app.exit(0);
     }
 }
 
@@ -297,75 +313,86 @@ pub(crate) mod tests {
     #[test]
     fn approved_windowless_or_not_listening_terminates_now_without_the_guard() {
         let (g, n) = ready();
-        assert_eq!(g.should_terminate(true, true, &n), Decision::Now);
-        assert_eq!(g.should_terminate(false, false, &n), Decision::Now);
+        assert_eq!(g.should_terminate(false, &n), Decision::Now);
         let not_ready = TerminateGuard::default();
-        assert_eq!(not_ready.should_terminate(false, true, &n), Decision::Now);
+        assert_eq!(not_ready.should_terminate(true, &n), Decision::Now);
         assert!(n.calls().is_empty());
+        g.approve(&n); // ⌘Q approved, nothing waiting → exit; a request racing the exit terminates
+        assert_eq!(g.should_terminate(true, &n), Decision::Now);
+        assert_eq!(n.calls(), ["exit"]);
     }
 
     #[test]
     fn listening_defers_to_the_guard_and_replies_its_outcome_once() {
         let (g, n) = ready();
-        assert_eq!(g.should_terminate(false, true, &n), Decision::Later);
+        assert_eq!(g.should_terminate(true, &n), Decision::Later);
         assert_eq!(n.calls(), ["ask 1"], "no reply before the guard finishes");
-        g.approve(Some(1), &n);
+        g.approve(&n);
         assert_eq!(n.calls(), ["ask 1", "reply true"], "approval replies YES and does not exit directly");
         g.cancel(Some(1), &n);
         assert_eq!(n.calls(), ["ask 1", "reply true"], "answered request: no second reply");
 
         let (g, n) = ready();
-        g.should_terminate(false, true, &n);
+        g.should_terminate(true, &n);
         g.cancel(Some(1), &n);
         assert_eq!(n.calls(), ["ask 1", "reply false"]);
     }
 
     #[test]
-    fn approval_without_a_matching_request_exits_directly() {
+    fn approval_with_nothing_waiting_exits_directly() {
         let (g, n) = ready();
-        g.approve(None, &n); // ⌘Q / close button
-        assert_eq!(n.calls(), ["exit"]);
         g.cancel(None, &n);
-        assert_eq!(n.calls(), ["exit"], "cancel with nothing pending is a no-op");
+        assert!(n.calls().is_empty(), "cancel with nothing pending is a no-op");
+        g.approve(&n); // ⌘Q / close button
+        assert_eq!(n.calls(), ["exit"]);
+    }
+
+    #[test]
+    fn approval_from_another_run_answers_the_waiting_request() {
+        // ⌘Q approved (quit_app in flight) while a Dock quit arrived: it gets YES, no app.exit.
+        let (g, n) = ready();
+        g.should_terminate(true, &n);
+        g.approve(&n);
+        assert_eq!(n.calls(), ["ask 1", "reply true"]);
     }
 
     #[test]
     fn stale_or_missing_ids_do_not_answer_the_pending_request() {
         let (g, n) = ready();
-        g.should_terminate(false, true, &n);
+        g.should_terminate(true, &n);
         g.cancel(Some(1), &n);
-        assert_eq!(g.should_terminate(false, true, &n), Decision::Later); // request 2
+        assert_eq!(g.should_terminate(true, &n), Decision::Later); // request 2
         g.cancel(Some(1), &n); // late reply from the finished guard run
         g.cancel(None, &n); // a ⌘Q guard cancelled
         assert_eq!(n.calls(), ["ask 1", "reply false", "ask 2"]);
-        g.approve(Some(2), &n);
+        g.approve(&n);
         assert_eq!(n.calls(), ["ask 1", "reply false", "ask 2", "reply true"]);
     }
 
     #[test]
     fn repeated_requests_while_pending_do_not_stack() {
         let (g, n) = ready();
-        assert_eq!(g.should_terminate(false, true, &n), Decision::Later);
-        assert_eq!(g.should_terminate(false, true, &n), Decision::Cancel);
-        assert_eq!(g.should_terminate(false, true, &n), Decision::Cancel);
+        assert_eq!(g.should_terminate(true, &n), Decision::Later);
+        assert_eq!(g.should_terminate(true, &n), Decision::Cancel);
+        assert_eq!(g.should_terminate(true, &n), Decision::Cancel);
         assert_eq!(n.calls(), ["ask 1"]);
         g.cancel(Some(1), &n);
         // After Cancel, a new request prompts again.
-        assert_eq!(g.should_terminate(false, true, &n), Decision::Later);
+        assert_eq!(g.should_terminate(true, &n), Decision::Later);
         assert_eq!(n.calls(), ["ask 1", "reply false", "ask 2"]);
     }
 
     #[test]
     fn page_unload_while_pending_replies_yes_and_stops_deferring() {
         let (g, n) = ready();
-        g.should_terminate(false, true, &n);
+        g.should_terminate(true, &n);
         g.page_unloaded(&n);
         assert_eq!(n.calls(), ["ask 1", "reply true"]);
-        assert_eq!(g.should_terminate(false, true, &n), Decision::Now, "no listener until ready again");
+        assert_eq!(g.should_terminate(true, &n), Decision::Now, "no listener until ready again");
         g.page_unloaded(&n);
         assert_eq!(n.calls(), ["ask 1", "reply true"], "nothing pending: no reply");
         g.set_ready();
-        assert_eq!(g.should_terminate(false, true, &n), Decision::Later);
+        assert_eq!(g.should_terminate(true, &n), Decision::Later);
     }
 
     #[test]
@@ -377,6 +404,7 @@ pub(crate) mod tests {
         let mut sent = Vec::new();
         latch.pump(|| {
             steps += 1;
+            assert!(steps <= 3, "pump kept running after the reply");
             if steps == 3 {
                 latch.reply(false, |a| sent.push(a));
             }
@@ -391,5 +419,16 @@ pub(crate) mod tests {
         assert!(hooks_installable(|_| false));
         assert!(!hooks_installable(|s| s == c"applicationShouldTerminate:"));
         assert!(!hooks_installable(|s| s == c"shrikePumpUntilReplied:"));
+    }
+
+    static SENT: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+
+    #[test]
+    fn app_native_forwards_the_reply_value_unchanged() {
+        let app = tauri::test::mock_app();
+        let native = AppNative { app: app.handle().clone(), send_reply: |_, a| SENT.lock().unwrap().push(a) };
+        native.reply(false);
+        native.reply(true);
+        assert_eq!(*SENT.lock().unwrap(), [false, true]);
     }
 }
