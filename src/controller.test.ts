@@ -520,12 +520,12 @@ describe("external changes (#10)", () => {
     recovery.discard.mockClear(); // Open released the previous document
     ctx.type("y");
     const { id, revision } = getIdentity(ctx.getState());
-    expect(c.revisionHighWater()).toBe(revision);
+    expect(c.persisted().revision).toBe(revision);
     ctx.external("/a.md", "theirs");
     await c.save();
     expect(recovery.discard).toHaveBeenCalledExactlyOnceWith(id, revision);
     expect(getIdentity(ctx.getState())).toEqual({ id, revision: revision + 1 });
-    expect(c.revisionHighWater()).toBe(revision + 1);
+    expect(c.persisted().revision).toBe(revision + 1);
     // A second Reload continues past the first.
     ctx.type("z");
     ctx.external("/a.md", "again");

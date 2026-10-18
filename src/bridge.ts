@@ -75,6 +75,10 @@ export function getIdentity(state: EditorState): DocIdentity {
   return state.field(identityField);
 }
 
+export function getGeneration(state: EditorState): number {
+  return state.field(generationField);
+}
+
 export function getPersisted(state: EditorState): Persisted {
   return { ...state.field(identityField), generation: state.field(generationField) };
 }

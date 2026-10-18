@@ -91,16 +91,15 @@ impl Grants {
         self.table().files.contains_key(path)
     }
 
-    /// Grant a recovered document's path (#11) — the canonical path stored in its snapshot — and
-    /// return it unchanged. Only that exact key is granted: if the path no longer resolves to
+    /// Grant a recovered document's path (#11) — the canonical path stored in its snapshot. Only
+    /// that exact key is granted: if the path no longer resolves to
     /// itself (a symlink swapped in between runs, a folder moved), the grant never follows it, and
     /// a save reports the mismatch ("no access" / "may have been moved") instead of writing
     /// elsewhere; it works again if the original comes back.
-    pub fn grant_recovered(&self, path: &str) -> String {
+    pub fn grant_recovered(&self, path: &Path) {
         // Every check re-canonicalizes the requested path and looks the result up, so the raw key
         // matches only while `path` still resolves to itself.
-        self.table().files.insert(PathBuf::from(path), Access::READ_WRITE);
-        path.to_owned()
+        self.table().files.insert(path.to_path_buf(), Access::READ_WRITE);
     }
 
     /// Test hook: key `path` exactly as given (as a grant made before the file existed would).
@@ -501,7 +500,7 @@ pub(crate) mod tests {
         fs::remove_file(&a).unwrap();
         symlink(&other, &a).unwrap(); // between runs
         let g = Grants::default();
-        assert_eq!(g.grant_recovered(&a.to_string_lossy()), a.to_string_lossy());
+        g.grant_recovered(&a);
         assert!(g.check(&a, Op::Write).is_err(), "resolves to other.md: not granted");
         assert!(g.check(&other, Op::Write).is_err());
         assert!(write_granted(&g, &a, "mine").is_err());
@@ -518,7 +517,7 @@ pub(crate) mod tests {
         let a = d.join("a.md");
         fs::write(&a, "doc").unwrap();
         let g = Grants::default();
-        g.grant_recovered(&a.to_string_lossy());
+        g.grant_recovered(&a);
         assert_eq!(read_granted(&g, &a).unwrap(), "doc");
     }
 }

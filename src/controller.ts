@@ -1,6 +1,6 @@
 import type { EditorState, Text, TransactionSpec } from "@codemirror/state";
 import { createEditorState, getMode } from "./editor";
-import { getIdentity, getPersisted, metadataChanged, type Persisted } from "./bridge";
+import { getPersisted, metadataChanged, type Persisted } from "./bridge";
 import { DEFAULT_FORMAT, decode, encode, type FileFormat } from "./doc";
 
 export type SaveChoice = "save" | "discard" | "cancel";
@@ -180,12 +180,6 @@ export class DocumentController {
     if (old.id !== s.id) await this.release(old.id, old.generation);
     return true;
   }, false);
-
-  /** Highest revision issued under the current document id: the current one, since revisions
-   *  only grow and Reload continues past it. */
-  revisionHighWater(): number {
-    return getIdentity(this.editor.getState()).revision;
-  }
 
   /** Id, revision and generation of the current state (the highest issued under its id). */
   persisted(): Persisted {

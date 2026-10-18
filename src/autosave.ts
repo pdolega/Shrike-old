@@ -1,12 +1,13 @@
 import type { Persisted } from "./bridge";
-import type { Recovery, Snapshot } from "./controller";
+import type { Snapshot } from "./controller";
 
 /** recovery.rs: `stale` = dropped (at or below the id's high-water or the snapshot on disk);
  *  `unavailable` = another Shrike process holds the recovery folder, so this one keeps none. */
 export type Committed = "written" | "stale" | "unavailable";
 
-export interface SnapshotStore extends Recovery {
+export interface SnapshotStore {
   commit(snapshot: Snapshot): Promise<Committed>;
+  discard(id: string, highWater: number): Promise<void>;
 }
 
 export interface Snapshotted {
