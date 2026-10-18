@@ -205,6 +205,10 @@ describe("applyChanges", () => {
     ["lone CR in insert", [{ from: 0, to: 0, insert: "\r" }]],
     ["BOM in insert", [{ from: 0, to: 0, insert: "a\uFEFF" }]],
     ["CR in a later change", [{ from: 0, to: 0, insert: "ok" }, { from: 1, to: 1, insert: "\r" }]],
+    ["lone high surrogate", [{ from: 0, to: 0, insert: "a\uD83D" }]],
+    ["lone high surrogate before a letter", [{ from: 0, to: 0, insert: "\uD83Da" }]],
+    ["lone low surrogate", [{ from: 0, to: 0, insert: "\uDE00b" }]],
+    ["reversed pair", [{ from: 0, to: 0, insert: "\uDE00\uD83D" }]],
     ["not an integer", [{ from: 0.5, to: 1, insert: "" }]],
     ["to not an integer", [{ from: 0, to: 1.5, insert: "" }]],
     ["NaN", [{ from: NaN, to: 1, insert: "" }]],
@@ -314,6 +318,39 @@ describe("applyChanges", () => {
     const { revision } = getIdentity(before);
     expect(agentEdit(target, [{ from: 1, to: 1, insert: "" }, { from: 2, to: 2, insert: "" }])).toEqual({ ok: true, revision });
     expect(getState()).toBe(before);
+    type("c");
+    run(undo);
+    expect(text()).toBe("");
+  });
+
+  test("inserts with well-formed surrogate pairs are accepted", () => {
+    const { target, type, text } = setup();
+    type("ab");
+    expect(agentEdit(target, [{ from: 1, to: 1, insert: "😀\uD834\uDD1E" }]).ok).toBe(true);
+    expect(text()).toBe("a😀𝄞b");
+  });
+
+  test.each([false, true])("deletion (mixed with an insertion: %s): text, revision, dirty, one-step undo/redo", async (mixed) => {
+    const { c, target, run, text, getState } = setup({ "/a.md": "abcd" });
+    await c.openPath("/a.md");
+    const held = readDocument(getState());
+    const changes: Change[] = [{ from: 1, to: 3, insert: "" }];
+    if (mixed) changes.push({ from: 4, to: 4, insert: "!" });
+    expect(applyChanges(target, held.id, held.revision, changes)).toEqual({ ok: true, revision: held.revision + 1 });
+    expect(text()).toBe(mixed ? "ad!" : "ad");
+    expect(c.isDirty()).toBe(true);
+    run(undo);
+    expect(text()).toBe("abcd");
+    expect(c.isDirty()).toBe(false);
+    run(redo);
+    expect(text()).toBe(mixed ? "ad!" : "ad");
+  });
+
+  test("effects-only apply does not split history: type, apply(no-op + effect), type, undo → both typings undone", () => {
+    const mark = StateEffect.define<number>();
+    const { target, type, run, text } = setup();
+    type("ab");
+    expect(agentEdit(target, [{ from: 2, to: 2, insert: "" }], [mark.of(1)]).ok).toBe(true);
     type("c");
     run(undo);
     expect(text()).toBe("");

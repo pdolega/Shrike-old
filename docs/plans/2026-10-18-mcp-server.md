@@ -15,7 +15,7 @@
 | Issue | What this plan uses |
 |---|---|
 | #6 | Rust grant table: `grants.check(canonical, Access::ReadWrite) -> bool`, `grants.add(canonical, GrantKind::File { read: true, write: true }, Source::Mcp)`. If names differ, adapt Task 7 only. Canonical document paths (Open dialog result canonicalized; after Save/Save As, `realpath` of the written path) are a requirement handed to #6; if #6 lands without it, Task 6a does it here. |
-| #8 | `src/bridge.ts`: `docInfo(): { documentId, revision }`, `applyChanges(documentId, revision, changes: {from,to,insert}[], userEvent: string, effects?: StateEffect<unknown>[]): { revision } \| BridgeError` (atomic, `isolateHistory: "full"`; `effects` go into **the same transaction** as the changes — the agent-mark effect must share the edit's history event, or ⌘Z would leave the mark behind). The `effects` parameter is a requirement handed to #8; if #8 lands without it, Task 6 adds it to `src/bridge.ts`. New/Open mint ids; Reload keeps the id with a fresh revision (per #10/#11). |
+| #8 (shipped) | `src/bridge.ts`: `getIdentity(state): { id, revision }`, `readDocument(state): { id, revision, text }`, `applyChanges(target, documentId, revision, changes: {from,to,insert}[], effects?: StateEffect<unknown>[]): { ok: true, revision } \| { ok: false, code, message }`. `target` = `{ state, dispatch, isBusy() }` (an `EditorView` plus `isBusy: () => controller.isBusy()`; `isBusy` is required). Checks in order: `closing` (state read-only), `busy`, `invalid_arguments` (no changes; non-string insert; insert containing `\r`, U+FEFF or a lone surrogate — #9 normalizes `\r\n`/`\r` → `\n` before calling; non-integer offsets), `wrong_document`, `stale_revision`, `out_of_range` (beyond length, `from > to`, inside a surrogate pair), `overlapping_edits` (changes may come in any order; touching is fine; equal insertion points keep input order). Applied as one transaction, `userEvent` fixed `"input.mcp"`, `isolateHistory: "full"` when the text changes; `effects` go into **the same transaction** as the changes — the agent-mark effect must share the edit's history event, or ⌘Z would leave the mark behind. Only empty inserts and no effects → ok with the unchanged revision, nothing dispatched. Does not return per-edit `ranges`: #9 computes them. Identity lives in a `StateField`; New/Open mint ids via `createEditorState`; Reload/recovery pass the kept identity as its 4th argument (per #10/#11). |
 | #10 | Nothing new; agent `open_file` uses the controller's internal load path, which records identity as for any Open. |
 
 **Not prerequisites — staged guarantees** (spec "Guarantees by stage"): #9 may land before or after #7 and #11. Until both are verified with an agent-edit case, the README MCP section states that agent edits, like typed text, are lost on Dock/AppleScript quit and on crash. The gate (who runs the check, depending on merge order) is in Task 9.
@@ -58,8 +58,7 @@ src/
   agentEdits.ts (+ .test.ts)  # Task 6: resolve oldText/range edits → changes (pure)
   agentMarks.ts (+ .test.ts)  # Task 6: StateField of agent-edit marks, title flag, next/previous commands
   mcp.ts (+ .test.ts)         # Task 6: "mcp-request" handler → bridge/controller → mcp_reply
-  controller.ts (+ test)      # Task 6: isBusy(), openForAgent(path, text, deadline): synchronous checks + swap
-  bridge.ts                   # Task 6: only if #8 lacks the `effects` parameter on applyChanges
+  controller.ts (+ test)      # Task 6: openForAgent(path, text, deadline): synchronous checks + swap (isBusy() shipped in #8)
   main.ts                     # Task 8: installMcp then mcp_ready; title marker
 src-tauri/src/menu.rs         # Task 8: Edit → Next/Previous Agent Change
 src-tauri/src/files.rs        # Task 6a (only if #6 didn't): canonical path after write
@@ -337,7 +336,7 @@ Tests (`FakeConsent` counting calls, controllable answers):
 
 ### Task 6: Webview side — edit resolution, request handler, controller hooks
 
-**Files:** `src/agentEdits.ts`, `src/agentEdits.test.ts`, `src/agentMarks.ts`, `src/agentMarks.test.ts`, `src/editor.ts`, `src/bridge.ts` (only if #8 lacks `effects` on `applyChanges`), `src/mcp.ts`, `src/mcp.test.ts`, `src/controller.ts`, `src/controller.test.ts`, `src/styles.css`, `src-tauri/src/mcp/frontend.rs`.
+**Files:** `src/agentEdits.ts`, `src/agentEdits.test.ts`, `src/agentMarks.ts`, `src/agentMarks.test.ts`, `src/editor.ts`, `src/mcp.ts`, `src/mcp.test.ts`, `src/controller.ts`, `src/controller.test.ts`, `src/styles.css`, `src-tauri/src/mcp/frontend.rs`.
 
 Interfaces:
 
@@ -374,7 +373,7 @@ export function hasAgentMarks(state: EditorState): boolean;
 export function nextAgentChange(view: EditorView): boolean; export function previousAgentChange(view: EditorView): boolean;
 
 // controller.ts additions
-isBusy(): boolean;                         // an exclusive() action is running or queued, or closing
+isBusy(): boolean;                         // shipped in #8: an exclusive() action is running or queued (closing is checked separately, first)
 /** Agent open, fully synchronous (no await): Rust already read the file. Never calls askSaveChanges or showError. */
 openForAgent(path: string, text: string, deadlineMs: number, now?: () => number):
   "opened" | "already_open" | "busy" | "dirty" | "closing";
@@ -402,9 +401,9 @@ impl Frontend {
 
 - [ ] Every op checks `closing` first (→ `closing`), then busy conditions.
 - [ ] `get_document`: `documentId`+`revision` given → id ≠ open → `wrong_document`, revision ≠ current → `stale_revision`; `mainText` first (≤ 2 000 units), then `readWindow` with the spec defaults and the byte budget left under `GET_RESULT_MAX_BYTES` (12 000) after serializing everything else; `selection.ranges` = main range first, then others in document order, ≤ 100, + `rangeCount`; `mainText` first 2 000 units (surrogate-safe) + `mainTextTruncated`; `dirty` from `controller.isDirty()`; `path` = `controller.path`.
-- [ ] `edit_document`: if `view.composing`, wait for `compositionend` up to min(1 s, deadline). Then one synchronous block: `closing` → `closing`; `controller.isBusy()` → `busy`; `documentId`/`revision` vs `bridge.docInfo()` → `wrong_document`/`stale_revision`; `resolveEdits` on normalized input; **then** `now() > deadlineMs` → `busy` (deadline checked after resolution, immediately before dispatch); `bridge.applyChanges(..., "input.mcp")`.
-- [ ] `open_file`: `controller.openForAgent(path, text, deadlineMs)` → `opened` / `already_open` → `docInfo()` + `length` + `alreadyOpen`; `closing` / `busy` / `dirty` → that error.
-- [ ] Agent marks: install `agentMarks` + `agentMarksHistory` in `createEditorState` (after `history()`); `mcp.ts` passes `effects: [addAgentMarks({id: ++n, ranges})]` to `bridge.applyChanges` — the **same** transaction as the changes (`ranges` = `insertedRanges(changes)` with kind `"text"`, or a `"del"` point for a pure deletion); controller dispatches `retireAgentMarks(maxId)` after a successful `writeTo` and `clearAgentMarks` when `isDirty()` turns false otherwise; `controller.title()` appends ` — edited by agent` while `hasAgentMarks`; CSS `.cm-agent-edit` (background tint, both themes) and the `⌫` widget.
+- [ ] `edit_document`: if `view.composing`, wait for `compositionend` up to min(1 s, deadline). Then one synchronous block: `closing` → `closing`; `controller.isBusy()` → `busy`; `documentId`/`revision` vs `getIdentity(view.state)` → `wrong_document`/`stale_revision`; `resolveEdits` on normalized input; **then** `now() > deadlineMs` → `busy` (deadline checked after resolution, immediately before dispatch); `applyChanges(target, documentId, revision, changes, effects)` (re-checks closing/busy/id/revision/ranges itself; `userEvent` is fixed `"input.mcp"`).
+- [ ] `open_file`: `controller.openForAgent(path, text, deadlineMs)` → `opened` / `already_open` → `getIdentity(view.state)` + `length` + `alreadyOpen`; `closing` / `busy` / `dirty` → that error.
+- [ ] Agent marks: install `agentMarks` + `agentMarksHistory` in `createEditorState` (after `history()`); `mcp.ts` passes `effects: [addAgentMarks({id: ++n, ranges})]` to `applyChanges` — the **same** transaction as the changes (`ranges` = `insertedRanges(changes)` with kind `"text"`, or a `"del"` point for a pure deletion); controller dispatches `retireAgentMarks(maxId)` after a successful `writeTo` and `clearAgentMarks` when `isDirty()` turns false otherwise; `controller.title()` appends ` — edited by agent` while `hasAgentMarks`; CSS `.cm-agent-edit` (background tint, both themes) and the `⌫` widget.
 
 Tests (Vitest, fake host as in `controller.test.ts`):
 - [ ] `resolveEdits`: unique match; 0 matches; 2 disjoint matches; `"aa"` in `"aaa"` → `ambiguous_match` (count 2); overlap vs touching; equal insertion points keep order; range beyond length; offset inside a surrogate pair; `\r\n` in `oldText`/`newText` normalized; emoji before the edit point.
