@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, Runtime, Window};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 
-use crate::grants::{Checked, FileId, Grants, Op};
+use crate::grants::{parent_dir, Checked, FileId, Grants, Op};
 
 fn decode(bytes: Vec<u8>, path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8 text.", path.display()))
@@ -14,16 +14,16 @@ fn decode(bytes: Vec<u8>, path: &Path) -> Result<String, String> {
 
 /// Atomic write to exactly `target`, resolving nothing: unique temp file in its directory, fsync,
 /// rename over it, keeping its permissions. The rename replaces whatever directory entry is there
-/// (a symlink swapped in after the check is replaced, never followed). `shown` is for messages.
-/// Returns the written file's identity.
-fn write_at(target: &Path, contents: &str, shown: &Path) -> Result<FileId, String> {
-    let fail = |e: std::io::Error| format!("Could not save {}: {e}", shown.display());
+/// (a symlink swapped in after the check is replaced, never followed). Returns the written file's
+/// identity.
+fn write_at(target: &Path, contents: &str) -> Result<FileId, String> {
+    let fail = |e: std::io::Error| format!("Could not save {}: {e}", target.display());
     let existing = fs::symlink_metadata(target).ok();
     // Rename only needs a writable folder, so respect the file's own read-only bit explicitly.
     if existing.as_ref().is_some_and(|m| m.permissions().readonly()) {
-        return Err(format!("Could not save {}: the file is read-only.", shown.display()));
+        return Err(format!("Could not save {}: the file is read-only.", target.display()));
     }
-    let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = parent_dir(target);
 
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(fail)?;
     tmp.write_all(contents.as_bytes()).map_err(fail)?;
@@ -36,7 +36,7 @@ fn write_at(target: &Path, contents: &str, shown: &Path) -> Result<FileId, Strin
             fs::Permissions::from_mode(0o644)
         }
     };
-    fs::set_permissions(tmp.path(), perms).map_err(fail)?;
+    tmp.as_file().set_permissions(perms).map_err(fail)?;
     let meta = tmp.as_file().metadata().map_err(fail)?;
     tmp.persist(target).map_err(|e| fail(e.error))?;
     Ok((meta.dev(), meta.ino()))
@@ -47,25 +47,26 @@ fn write_at(target: &Path, contents: &str, shown: &Path) -> Result<FileId, Strin
 /// same-uid process swapping a *parent directory* between check and open; the webview can't.
 pub fn read_checked(c: &Checked) -> Result<String, String> {
     let shown = c.path.display();
+    let fail = |e: std::io::Error| format!("Could not read {shown}: {e}");
     let changed = || format!("Could not read {shown}: the file changed while opening it.");
     let mut f = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&c.path) {
         Ok(f) => f,
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(changed()),
-        Err(e) => return Err(format!("Could not read {shown}: {e}")),
+        Err(e) => return Err(fail(e)),
     };
-    let meta = f.metadata().map_err(|e| format!("Could not read {shown}: {e}"))?;
+    let meta = f.metadata().map_err(fail)?;
     if c.id != Some((meta.dev(), meta.ino())) {
         return Err(changed());
     }
     let mut bytes = Vec::new();
-    f.read_to_end(&mut bytes).map_err(|e| format!("Could not read {shown}: {e}"))?;
+    f.read_to_end(&mut bytes).map_err(fail)?;
     decode(bytes, &c.path)
 }
 
 /// Write the checked canonical path itself (no re-resolution), so a target swapped for a symlink
 /// after the check gets replaced and the symlink's (ungranted) target is never written.
 pub fn write_checked(c: &Checked, contents: &str) -> Result<FileId, String> {
-    write_at(&c.path, contents, &c.path)
+    write_at(&c.path, contents)
 }
 
 /// Read `path` if granted. The grant lock is released before any I/O.
@@ -143,10 +144,8 @@ pub async fn pick_save_path<R: Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grants::tests::dir;
     use std::os::unix::fs::{symlink, PermissionsExt};
-    use tauri::ipc::{CallbackFn, InvokeBody};
-    use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
-    use tauri::webview::InvokeRequest;
 
     /// Grants for exactly `p`.
     fn granting(p: &Path) -> Grants {
@@ -197,7 +196,7 @@ mod tests {
     fn write_into_missing_dir_fails() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("gone/x.md");
-        let err = write_at(&p, "x", &p).unwrap_err();
+        let err = write_at(&p, "x").unwrap_err();
         assert!(err.contains("Could not save"), "{err}");
         assert!(!dir.path().join("gone").exists());
     }
@@ -272,12 +271,6 @@ mod tests {
 
     // --- Check bound to the file actually used (symlink swapped in between check and I/O). ---
 
-    fn canon_dir() -> (tempfile::TempDir, PathBuf) {
-        let d = tempfile::tempdir().unwrap();
-        let p = fs::canonicalize(d.path()).unwrap();
-        (d, p)
-    }
-
     /// Replace `at` with a symlink to `to` (as an attacker racing the check would).
     fn swap_to_symlink(at: &Path, to: &Path) {
         fs::remove_file(at).unwrap();
@@ -286,7 +279,7 @@ mod tests {
 
     #[test]
     fn read_after_check_rejects_symlink_swapped_in() {
-        let (_d, dir) = canon_dir();
+        let (_d, dir) = dir();
         let granted = dir.join("granted.md");
         let secret = dir.join("secret.md");
         fs::write(&granted, "ok").unwrap();
@@ -300,7 +293,7 @@ mod tests {
     #[test]
     fn read_after_check_rejects_any_symlink_at_checked_path() {
         // Even one leading back to the checked file: the canonical path must be the file itself.
-        let (_d, dir) = canon_dir();
+        let (_d, dir) = dir();
         let granted = dir.join("granted.md");
         let moved = dir.join("moved.md");
         fs::write(&granted, "ok").unwrap();
@@ -313,7 +306,7 @@ mod tests {
 
     #[test]
     fn read_after_check_rejects_different_file_swapped_in() {
-        let (_d, dir) = canon_dir();
+        let (_d, dir) = dir();
         let granted = dir.join("granted.md");
         let secret = dir.join("secret.md");
         fs::write(&granted, "ok").unwrap();
@@ -327,7 +320,7 @@ mod tests {
 
     #[test]
     fn write_after_check_replaces_swapped_symlink_not_its_target() {
-        let (_d, dir) = canon_dir();
+        let (_d, dir) = dir();
         let granted = dir.join("granted.md");
         let secret = dir.join("secret.md");
         fs::write(&granted, "ok").unwrap();
@@ -343,23 +336,12 @@ mod tests {
     // --- The real commands, over Tauri's mock IPC, with the app's own handler table. ---
 
     fn invoke(grants: Grants, cmd: &str, body: serde_json::Value) -> Result<serde_json::Value, serde_json::Value> {
-        let app = mock_builder().manage(grants).invoke_handler(crate::handlers()).build(mock_context(noop_assets())).unwrap();
-        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
-        let req = InvokeRequest {
-            cmd: cmd.into(),
-            callback: CallbackFn(0),
-            error: CallbackFn(1),
-            url: "tauri://localhost".parse().unwrap(),
-            body: InvokeBody::Json(body),
-            headers: Default::default(),
-            invoke_key: INVOKE_KEY.to_string(),
-        };
-        get_ipc_response(&webview, req).map(|b| b.deserialize::<serde_json::Value>().unwrap())
+        crate::ipc_test::invoke(tauri::test::mock_builder().manage(grants), cmd, body)
     }
 
     #[test]
     fn read_file_command_rejects_ungranted_and_reads_granted() {
-        let (_d, dir) = canon_dir();
+        let (_d, dir) = dir();
         let p = dir.join("a.md");
         fs::write(&p, "secret").unwrap();
         let err = invoke(Grants::default(), "read_file", serde_json::json!({ "path": p })).unwrap_err();
@@ -370,7 +352,7 @@ mod tests {
 
     #[test]
     fn write_file_command_rejects_ungranted_and_returns_realpath() {
-        let (_d, dir) = canon_dir();
+        let (_d, dir) = dir();
         let real = dir.join("real.md");
         let link = dir.join("notes.md");
         fs::write(&real, "old").unwrap();
@@ -386,7 +368,7 @@ mod tests {
 
     #[test]
     fn picked_existing_file_registers_read_and_write_access() {
-        let (_d, dir) = canon_dir();
+        let (_d, dir) = dir();
         let real = dir.join("real.md");
         let link = dir.join("notes.md");
         fs::write(&real, "old").unwrap();
@@ -401,7 +383,7 @@ mod tests {
 
     #[test]
     fn picked_new_save_path_registers_write_access() {
-        let (_d, dir) = canon_dir();
+        let (_d, dir) = dir();
         let new = dir.join("new.md");
         let grants = Grants::default();
         let picked = grant_picked(&grants, Some(FilePath::Path(new.clone()))).unwrap().unwrap();

@@ -179,20 +179,24 @@ pub fn resolve(path: &Path) -> io::Result<PathBuf> {
         Err(e) if fs::symlink_metadata(path).is_ok() => Err(e),
         Err(e) => {
             let name = path.file_name().ok_or(e)?;
-            let parent = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            Ok(fs::canonicalize(parent)?.join(name))
+            Ok(fs::canonicalize(parent_dir(path))?.join(name))
         }
     }
 }
 
+/// The folder `path` lives in ("." for a bare file name).
+pub fn parent_dir(path: &Path) -> &Path {
+    path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::files::{read_granted, write_granted};
     use std::os::unix::fs::symlink;
 
     /// tempdir() lives under /var → /private/var on macOS: compare against canonical forms.
-    fn dir() -> (tempfile::TempDir, PathBuf) {
+    pub(crate) fn dir() -> (tempfile::TempDir, PathBuf) {
         let d = tempfile::tempdir().unwrap();
         let p = fs::canonicalize(d.path()).unwrap();
         (d, p)
@@ -333,17 +337,15 @@ mod tests {
 
     #[test]
     fn relative_launch_path_becomes_absolute_and_granted() {
-        let dir = std::env::temp_dir().join(format!("shrike-abs-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let (_d, dir) = dir();
         fs::write(dir.join("a.md"), "x").unwrap();
         let cwd = std::env::current_dir().unwrap();
         std::env::set_current_dir(&dir).unwrap();
         let g = Grants::default();
         let got = g.grant_launch("a.md");
         std::env::set_current_dir(cwd).unwrap();
-        let want = fs::canonicalize(dir.join("a.md")).unwrap();
+        let want = dir.join("a.md");
         let checked = g.check(&want, Op::Write);
-        fs::remove_dir_all(&dir).unwrap();
         assert_eq!(got, want.to_string_lossy());
         assert!(Path::new(&got).is_absolute());
         assert_eq!(checked.unwrap().path, want);
@@ -411,18 +413,25 @@ mod tests {
     const CAFE_NFD: &str = "cafe\u{301}.md";
     const CAFE_NFC: &str = "caf\u{e9}.md";
 
+    /// (key, on-disk) spellings of café.md with the NFC one created; None if this volume doesn't
+    /// map the NFD spelling onto it.
+    fn cafe(dir: &Path, contents: &str) -> Option<(PathBuf, PathBuf)> {
+        let (key, on_disk) = (dir.join(CAFE_NFD), dir.join(CAFE_NFC));
+        fs::write(&on_disk, contents).unwrap();
+        if fs::canonicalize(&key).ok().as_deref() != Some(on_disk.as_path()) {
+            eprintln!("skipped: this volume doesn't normalize names");
+            return None;
+        }
+        Some((key, on_disk))
+    }
+
     #[test]
     fn written_path_with_different_on_disk_spelling_stays_granted() {
         let (_d, dir) = dir();
-        let key = dir.join(CAFE_NFD); // what the save panel / CLI handed us
-        let on_disk = dir.join(CAFE_NFC);
-        fs::write(&on_disk, "old").unwrap(); // volume holds the other spelling
+        // key: what the save panel / CLI handed us; on_disk: the spelling the volume holds.
+        let Some((key, on_disk)) = cafe(&dir, "old") else { return };
         let m = fs::metadata(&on_disk).unwrap();
         let id = (m.dev(), m.ino());
-        if fs::canonicalize(&key).ok().as_deref() != Some(on_disk.as_path()) {
-            eprintln!("skipped: this volume doesn't normalize names");
-            return;
-        }
         let g = Grants::default();
         g.files_insert_raw(&key);
         assert!(g.check(&on_disk, Op::Write).is_err()); // key spelling only, as after a new-file grant
@@ -433,13 +442,7 @@ mod tests {
     #[test]
     fn written_alias_not_granted_for_a_different_file() {
         let (_d, dir) = dir();
-        let key = dir.join(CAFE_NFD);
-        let on_disk = dir.join(CAFE_NFC);
-        fs::write(&on_disk, "secret").unwrap();
-        if fs::canonicalize(&key).ok().as_deref() != Some(on_disk.as_path()) {
-            eprintln!("skipped: this volume doesn't normalize names");
-            return;
-        }
+        let Some((key, on_disk)) = cafe(&dir, "secret") else { return };
         let g = Grants::default();
         g.files_insert_raw(&key);
         let other = fs::metadata(dir.as_path()).unwrap();
