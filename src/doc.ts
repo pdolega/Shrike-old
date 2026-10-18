@@ -7,7 +7,7 @@ export interface FileFormat {
 
 export const DEFAULT_FORMAT: FileFormat = { bom: false, eol: "\n", mixed: false };
 
-const BOM = "\uFEFF";
+export const BOM = "\uFEFF";
 const BREAK = /\r\n|\r|\n/g;
 
 export function decode(raw: string): { text: string; format: FileFormat } {

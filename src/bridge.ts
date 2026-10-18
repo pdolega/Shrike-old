@@ -1,5 +1,6 @@
-import { ChangeSet, StateField, type EditorState, type StateEffect, type TransactionSpec } from "@codemirror/state";
+import { ChangeSet, StateField, codePointAt, codePointSize, type EditorState, type StateEffect, type TransactionSpec } from "@codemirror/state";
 import { isolateHistory } from "@codemirror/commands";
+import { BOM } from "./doc";
 
 /** `id` is minted on New and Open; `revision` counts text changes (human or agent) under that id. */
 export interface DocIdentity {
@@ -34,12 +35,10 @@ export interface EditTarget {
 
 export const AGENT_USER_EVENT = "input.mcp";
 
-export const newDocumentId = (): string => crypto.randomUUID();
-
 // Lives in the editor state, so the revision moves with the doc in the same transaction:
 // nothing runs on the keystroke path beyond this field's update.
 const identityField = StateField.define<DocIdentity>({
-  create: () => ({ id: newDocumentId(), revision: 0 }),
+  create: () => ({ id: crypto.randomUUID(), revision: 0 }),
   update: (v, tr) => (tr.docChanged ? { id: v.id, revision: v.revision + 1 } : v),
 });
 
@@ -55,28 +54,16 @@ export function readDocument(state: EditorState): DocIdentity & { text: string }
   return { ...getIdentity(state), text: state.doc.toString() };
 }
 
-const isHigh = (c: number) => c >= 0xd800 && c <= 0xdbff;
-const isLow = (c: number) => c >= 0xdc00 && c <= 0xdfff;
-
+/** Outside the doc, or between the two halves of a surrogate pair. */
 function badOffset(state: EditorState, pos: number): boolean {
   if (pos < 0 || pos > state.doc.length) return true;
-  if (pos === 0 || pos === state.doc.length) return false;
-  const pair = state.sliceDoc(pos - 1, pos + 1);
-  return isHigh(pair.charCodeAt(0)) && isLow(pair.charCodeAt(1));
+  const around = state.sliceDoc(pos - 1, pos + 1);
+  return around.length === 2 && codePointSize(codePointAt(around, 0)) === 2;
 }
 
-/** No lone surrogates (String.isWellFormed is ES2024; the build targets ES2022 / Safari 16). */
-function wellFormed(text: string): boolean {
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i);
-    if (isLow(c)) return false;
-    if (isHigh(c)) {
-      if (!isLow(text.charCodeAt(i + 1))) return false;
-      i++;
-    }
-  }
-  return true;
-}
+// With `u`, a well-formed pair is one code point, so this matches only lone surrogates
+// (String.isWellFormed is ES2024; the build targets ES2022 / Safari 16).
+const LONE_SURROGATE = /\p{Cs}/u;
 
 const fail = (code: ApplyError, message: string): ApplyResult => ({ ok: false, code, message });
 
@@ -91,7 +78,7 @@ function check(target: EditTarget, documentId: string, revision: number, changes
     // normalizes agent text (\r\n, \r → \n) before calling.
     if (typeof c.insert !== "string") return fail("invalid_arguments", `change ${i}: insert is not a string`);
     if (c.insert.includes("\r")) return fail("invalid_arguments", `change ${i}: insert contains \\r`);
-    if (!wellFormed(c.insert)) return fail("invalid_arguments", `change ${i}: insert has a lone surrogate`);
+    if (LONE_SURROGATE.test(c.insert)) return fail("invalid_arguments", `change ${i}: insert has a lone surrogate`);
     if (!Number.isInteger(c.from) || !Number.isInteger(c.to)) return fail("invalid_arguments", `change ${i}: offsets must be integers`);
   }
   const cur = getIdentity(state);
@@ -102,13 +89,13 @@ function check(target: EditTarget, documentId: string, revision: number, changes
       return fail("out_of_range", `change ${i}: [${c.from}, ${c.to}) is not a range of the document (length ${state.doc.length})`);
   // Any input order: stable sort by (from, to), so an insert at a replacement's start goes before
   // it and equal insertion points keep input order; then only real overlaps fail (touching is fine).
-  const sorted = changes.map(({ from, to, insert }) => ({ from, to, insert })).sort((a, b) => a.from - b.from || a.to - b.to);
+  const sorted = [...changes].sort((a, b) => a.from - b.from || a.to - b.to);
   for (let i = 1; i < sorted.length; i++)
     if (sorted[i].from < sorted[i - 1].to)
       return fail("overlapping_edits", `[${sorted[i - 1].from}, ${sorted[i - 1].to}) and [${sorted[i].from}, ${sorted[i].to}) overlap`);
   const set = state.changes(sorted);
   // A leading U+FEFF would be taken for a BOM on save/reopen (doc.ts); elsewhere it is plain text.
-  if (set.apply(state.doc).sliceString(0, 1) === "\uFEFF")
+  if (set.apply(state.doc).sliceString(0, 1) === BOM)
     return fail("invalid_arguments", "the document would start with U+FEFF (read as a byte order mark)");
   return set;
 }
@@ -129,7 +116,7 @@ export function applyChanges(
   if (set.empty) return { ok: true, revision };
   target.dispatch({
     changes: set,
-    effects: effects ? [...effects] : undefined,
+    effects,
     annotations: isolateHistory.of("full"),
     userEvent: AGENT_USER_EVENT,
     scrollIntoView: false,
