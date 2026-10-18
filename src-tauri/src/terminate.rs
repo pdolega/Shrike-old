@@ -431,4 +431,25 @@ pub(crate) mod tests {
         native.reply(true);
         assert_eq!(*SENT.lock().unwrap(), [false, true]);
     }
+
+    static CANCEL_SENT: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+
+    #[test]
+    fn app_native_emits_the_pending_request_id_and_that_id_answers_it() {
+        use tauri::Listener;
+        let app = tauri::test::mock_app();
+        let emitted = Arc::new(Mutex::new(Vec::new()));
+        let seen = emitted.clone();
+        app.listen("quit-request", move |e| seen.lock().unwrap().push(e.payload().to_owned()));
+        let native = AppNative { app: app.handle().clone(), send_reply: |_, a| CANCEL_SENT.lock().unwrap().push(a) };
+        let g = TerminateGuard::default();
+        g.set_ready();
+        for _ in 0..2 {
+            assert_eq!(g.should_terminate(true, &native), Decision::Later);
+            let id: u64 = emitted.lock().unwrap().last().expect("quit-request emitted").parse().unwrap();
+            g.cancel(Some(id), &native); // what the frontend sends back after Cancel
+        }
+        assert_eq!(*emitted.lock().unwrap(), ["1", "2"]);
+        assert_eq!(*CANCEL_SENT.lock().unwrap(), [false, false], "each emitted id answered its own request");
+    }
 }
