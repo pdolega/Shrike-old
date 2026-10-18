@@ -8,12 +8,15 @@ const probe = vi.hoisted(() => ({
   invoke: vi.fn(),
   host: undefined as Host | undefined,
   listeners: {} as Record<string, (e: { payload: string }) => void>,
+  /** Boot order of listen() and invoke() calls. */
+  log: [] as string[],
   closeAndQuit: vi.fn(async (_exit: () => Promise<void>) => false),
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: probe.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async (name: string, cb: (e: { payload: string }) => void) => {
     probe.listeners[name] = cb;
+    probe.log.push(`listen ${name}`);
     return () => {};
   }),
 }));
@@ -35,7 +38,7 @@ vi.mock("./controller", () => ({
 }));
 
 beforeAll(async () => {
-  probe.invoke.mockResolvedValue(null);
+  probe.invoke.mockImplementation(async (cmd: string) => (probe.log.push(`invoke ${cmd}`), null));
   vi.stubGlobal("document", { getElementById: () => ({}) });
   try {
     await import("./main");
@@ -60,11 +63,24 @@ test("production Host propagates write_file failure", async () => {
 test("menu quit runs the guard; cancel replies quit_cancelled, approval invokes quit_app", async () => {
   probe.closeAndQuit.mockResolvedValueOnce(false);
   probe.listeners.menu({ payload: "quit" });
-  await vi.waitFor(() => expect(probe.invoke).toHaveBeenLastCalledWith("quit_cancelled"));
+  await vi.waitFor(() => expect(probe.invoke).toHaveBeenLastCalledWith("quit_cancelled", { request: null }));
 
   probe.invoke.mockClear();
   probe.closeAndQuit.mockImplementationOnce(async (exit) => (await exit(), true));
   probe.listeners.menu({ payload: "quit" });
-  await vi.waitFor(() => expect(probe.invoke).toHaveBeenCalledWith("quit_app"));
-  expect(probe.invoke).not.toHaveBeenCalledWith("quit_cancelled");
+  await vi.waitFor(() => expect(probe.invoke).toHaveBeenCalledWith("quit_app", { request: null }));
+  expect(probe.invoke).not.toHaveBeenCalledWith("quit_cancelled", expect.anything());
+});
+
+test("quit-request (Dock/logout/AppleScript) runs the guard and answers with its id", async () => {
+  probe.invoke.mockClear();
+  probe.closeAndQuit.mockResolvedValueOnce(false);
+  probe.listeners["quit-request"]({ payload: 4 as unknown as string });
+  await vi.waitFor(() => expect(probe.invoke).toHaveBeenLastCalledWith("quit_cancelled", { request: 4 }));
+});
+
+test("quit_guard_ready is sent only after the quit-request listener is installed", () => {
+  const ready = probe.log.indexOf("invoke quit_guard_ready");
+  expect(ready).toBeGreaterThan(probe.log.indexOf("listen quit-request"));
+  expect(probe.log.indexOf("listen quit-request")).toBeGreaterThanOrEqual(0);
 });

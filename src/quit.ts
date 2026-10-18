@@ -1,23 +1,30 @@
 import type { Invoke } from "./host";
 
-/** The quit action (⌘Q, close button, and Dock/logout/AppleScript quit via Rust's
- *  `applicationShouldTerminate:`). Runs the save guard and always tells Rust the outcome:
- *  `quit_app` once approved, `quit_cancelled` on Cancel, a failed save or an error, so a waiting
- *  terminate request is always answered. Quits requested while one is running join it instead of
- *  stacking a second prompt. */
+/** The quit action (⌘Q, close button, and Dock/logout/AppleScript quit, which Rust's
+ *  `applicationShouldTerminate:` sends as a `quit-request` with an id). Runs the save guard and
+ *  always tells Rust the outcome: `quit_app` once approved, `quit_cancelled` on Cancel, a failed
+ *  save or an error, each with the terminate request it answers (null if none), so a waiting
+ *  request is always answered and a late reply can't answer a newer one. Quits requested while one
+ *  is running join it instead of stacking a second prompt. */
 export function quitter(
   closeAndQuit: (exit: () => Promise<void>) => Promise<boolean>,
   invoke: Invoke,
-): () => Promise<void> {
+): (request?: number) => Promise<void> {
   let running: Promise<void> | undefined;
+  let request: number | null = null;
   const run = async () => {
     let approved = false;
     try {
-      approved = await closeAndQuit(() => invoke<void>("quit_app"));
+      approved = await closeAndQuit(() => invoke<void>("quit_app", { request }));
     } finally {
+      const answered = request;
       running = undefined;
-      if (!approved) await invoke<void>("quit_cancelled");
+      request = null;
+      if (!approved) await invoke<void>("quit_cancelled", { request: answered });
     }
   };
-  return () => (running ??= run());
+  return (req) => {
+    if (req !== undefined) request = req;
+    return (running ??= run());
+  };
 }
