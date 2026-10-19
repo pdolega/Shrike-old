@@ -81,11 +81,12 @@ export function buildDecorations(
     seen.add(key + a + ":" + b);
     inline.push(deco.range(a, b));
   };
-  /** Hide [a, b) clipped to [from, to], one piece per document line, skipping active lines. */
-  const hide = (a: number, b: number, from: number, to: number) => {
+  /** Hide [a, b) (or draw `deco` over it) clipped to [from, to], one piece per document line,
+   *  skipping active lines. */
+  const hide = (a: number, b: number, from: number, to: number, deco = HIDDEN) => {
     for (let pos = a; pos < b; ) {
       const line = state.doc.lineAt(pos);
-      if (!isActive(state, revealed, line)) add(HIDDEN, Math.max(pos, from), Math.min(b, line.to, to), "hide");
+      if (!isActive(state, revealed, line)) add(deco, Math.max(pos, from), Math.min(b, line.to, to), "hide");
       pos = line.to + 1;
     }
   };
@@ -107,8 +108,8 @@ export function buildDecorations(
         if (mark) add(mark, Math.max(node.from, from), Math.min(node.to, to), name);
 
         if (name === "TaskMarker") {
-          if (node.from >= from && node.to <= to && !isActive(state, revealed, state.doc.lineAt(node.from)))
-            add(TASK[state.sliceDoc(node.from + 1, node.from + 2) === " " ? 0 : 1], node.from, node.to, "task");
+          // A checkbox is never clipped: it would cover part of the marker.
+          if (node.from >= from && node.to <= to) hide(node.from, node.to, from, to, TASK[Number(taskChecked(state, node.from))]);
         } else if (ALWAYS_HIDE.has(name)) {
           let end = node.to;
           if (name === "HeaderMark" && state.sliceDoc(end, end + 1) === " ") end++;
@@ -132,13 +133,16 @@ export function buildDecorations(
   return Decoration.set(out, true);
 }
 
+/** The task marker starting at `pos` is `[x]` or `[X]`. */
+const taskChecked = (state: EditorState, pos: number) => state.sliceDoc(pos + 1, pos + 2) !== " ";
+
 /** The toggle of the task marker starting at `pos` (`[ ]` ↔ `[x]`, `[X]` → `[ ]`): one isolated undo
  *  step, selection only mapped. Null when `pos` is not a task marker or the editor is read-only. */
 export function taskToggle(state: EditorState, pos: number): TransactionSpec | null {
   if (state.readOnly) return null;
   const node = syntaxTree(state).resolveInner(pos, 1);
   if (node.name !== "TaskMarker" || node.from !== pos) return null;
-  const insert = state.sliceDoc(pos + 1, pos + 2) === " " ? "x" : " ";
+  const insert = taskChecked(state, pos) ? " " : "x";
   return { changes: { from: pos + 1, to: pos + 2, insert }, userEvent: "input.toggle", annotations: isolateHistory.of("full") };
 }
 
@@ -158,7 +162,7 @@ export function taskClick(e: MouseEvent, view: TaskView): boolean {
 }
 
 /** The rendered view's checkbox handlers (registered on `livePreview`). */
-export const taskHandlers = { mousedown: (e: MouseEvent, view: EditorView) => taskClick(e, view), click: (e: MouseEvent, view: EditorView) => taskClick(e, view) };
+export const taskHandlers = { mousedown: taskClick, click: taskClick };
 
 export const livePreview = ViewPlugin.fromClass(
   class {
