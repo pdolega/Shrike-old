@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { readFileSync } from "node:fs";
-import { EditorSelection, EditorState, type TransactionSpec } from "@codemirror/state";
+import { EditorSelection, EditorState, type Extension, type TransactionSpec } from "@codemirror/state";
 import type { WidgetType } from "@codemirror/view";
 import { ensureSyntaxTree } from "@codemirror/language";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
@@ -9,26 +9,26 @@ import { buildDecorations, livePreview, revealedRanges, taskClick, taskHandlers,
 import { createEditorState, setEditableEffect } from "./editor";
 import { decode, encode } from "./doc";
 
-type D = { from: number; to: number; cls?: string; hidden: boolean; checked?: boolean };
+type D = { from: number; to: number; cls?: string; hidden: boolean; widget?: WidgetType; checked?: boolean };
 
-function stateOf(doc: string, selection: EditorSelection) {
+function stateOf(doc: string, selection: EditorSelection, extensions: Extension = []) {
   const state = EditorState.create({
     doc,
     selection,
-    extensions: [markdown({ base: markdownLanguage }), EditorState.allowMultipleSelections.of(true)],
+    extensions: [markdown({ base: markdownLanguage }), EditorState.allowMultipleSelections.of(true), extensions],
   });
   ensureSyntaxTree(state, state.doc.length, 5000);
   return state;
 }
-function decos(doc: string, selection: EditorSelection, ranges?: { from: number; to: number }[]): D[] {
-  const state = stateOf(doc, selection);
+function decosOf(state: EditorState, ranges?: { from: number; to: number }[]): D[] {
   const out: D[] = [];
   buildDecorations(state, ranges ?? [{ from: 0, to: state.doc.length }]).between(0, state.doc.length, (from, to, v) => {
-    const checked = (v.spec.widget as { checked?: boolean } | undefined)?.checked;
-    out.push({ from, to, cls: v.spec.class, hidden: !!v.spec.hiddenMarker, ...(checked === undefined ? {} : { checked }) });
+    const widget = v.spec.widget as (WidgetType & { checked: boolean }) | undefined;
+    out.push({ from, to, cls: v.spec.class, hidden: !!v.spec.hiddenMarker, widget, checked: widget?.checked });
   });
   return out;
 }
+const decos = (doc: string, selection: EditorSelection, ranges?: { from: number; to: number }[]) => decosOf(stateOf(doc, selection), ranges);
 const cursor = (pos: number) => EditorSelection.single(pos);
 const hiddenText = (doc: string, ds: D[]) => ds.filter((d) => d.hidden).map((d) => doc.slice(d.from, d.to));
 
@@ -189,11 +189,7 @@ describe("task lists", () => {
   });
   test("a revealed range shows the raw marker", () => {
     const doc = "x\n\n- [ ] a\n";
-    const state = EditorState.create({ doc, extensions: [markdown({ base: markdownLanguage }), revealedOf(doc.indexOf("a"))] });
-    ensureSyntaxTree(state, doc.length, 5000);
-    let n = 0;
-    buildDecorations(state, [{ from: 0, to: doc.length }]).between(0, doc.length, () => void n++);
-    expect(n).toBe(0);
+    expect(decosOf(stateOf(doc, cursor(0), revealedOf(doc.indexOf("a"))))).toEqual([]);
   });
   test("nested lists: each task gets its own checkbox", () => {
     const doc = "x\n\n- [ ] a\n  - [x] b\n    1. [ ] c\n";
@@ -231,16 +227,11 @@ const revealedOf = (pos: number) => revealedRanges.of({ from: pos, to: pos });
 
 describe("checkbox widget", () => {
   afterEach(() => vi.unstubAllGlobals());
-  const widgets = (doc: string) => {
-    const state = stateOf(doc, cursor(0));
-    const out: Array<{ toDOM(): HTMLInputElement; ignoreEvent(e?: Event): boolean }> = [];
-    buildDecorations(state, [{ from: 0, to: doc.length }]).between(0, doc.length, (_f, _t, v) => void (v.spec.widget && out.push(v.spec.widget)));
-    return out;
-  };
+  const widgets = (s: EditorState) => decosOf(s).flatMap((d) => (d.widget ? [d.widget] : []));
   const doc = "x\n\n- [ ] a\n- [x] b\n- [X] c\n";
   test("toDOM: an unfocusable checkbox showing the source state ([ ] / [x] / [X])", () => {
     vi.stubGlobal("document", { createElement: (tagName: string) => ({ tagName }) });
-    expect(widgets(doc).map((w) => w.toDOM())).toEqual(
+    expect(widgets(stateOf(doc, cursor(0))).map((w) => w.toDOM({} as never))).toEqual(
       [false, true, true].map((checked) => ({ tagName: "input", type: "checkbox", className: "cm-task", checked, tabIndex: -1 })),
     );
   });
@@ -250,8 +241,7 @@ describe("checkbox widget", () => {
     const after = before.update(taskToggle(before, text.indexOf("[ ]"))!).state;
     ensureSyntaxTree(after, after.doc.length, 5000);
     const widgetOf = (s: EditorState) => {
-      const ws: WidgetType[] = [];
-      buildDecorations(s, [{ from: 0, to: s.doc.length }]).between(0, s.doc.length, (_f, _t, v) => void (v.spec.widget && ws.push(v.spec.widget)));
+      const ws = widgets(s);
       expect(ws).toHaveLength(1);
       return ws[0];
     };
@@ -261,7 +251,7 @@ describe("checkbox widget", () => {
     expect(unchecked.eq(widgetOf(before))).toBe(true);
   });
   test("forwards its events to the editor (ignoreEvent false), so taskClick sees them", () => {
-    const ws = widgets(doc);
+    const ws = widgets(stateOf(doc, cursor(0)));
     expect(ws).toHaveLength(3);
     for (const w of ws) for (const type of ["mousedown", "click"]) expect(w.ignoreEvent({ type } as Event)).toBe(false);
   });
@@ -286,16 +276,13 @@ describe("task toggle", () => {
   }
 
   test.each([
-    ["a", "- [x] a"],
-    ["b", "- [ ] b"],
-    ["c", "- [ ] c"],
-  ])("toggles %s: only the marker letter changes", (letter, line) => {
+    ["a", "[ ] a", "[x] a"],
+    ["b", "[x] b", "[ ] b"],
+    ["c", "[X] c", "[ ] c"],
+  ])("toggles %s: only the marker letter changes", (letter, from, to) => {
     const t = setup();
-    const pos = marker(TEXT, letter);
-    const spec = taskToggle(t.view.state, pos)!;
-    t.view.dispatch(spec);
-    const lines = TEXT.split("\n");
-    expect(t.text()).toBe(lines.map((l) => (l.endsWith(` ${letter}`) ? line : l)).join("\n"));
+    t.view.dispatch(taskToggle(t.view.state, marker(TEXT, letter))!);
+    expect(t.text()).toBe(TEXT.replace(from, to));
     expect(t.view.state.selection.main.head).toBe(2);
   });
   test("one transaction, user event input.toggle, one undo step; undo/redo", () => {
