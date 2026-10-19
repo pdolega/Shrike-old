@@ -157,6 +157,9 @@ export function taskClick(e: MouseEvent, view: TaskView): boolean {
   return true;
 }
 
+/** The rendered view's checkbox handlers (registered on `livePreview`). */
+export const taskHandlers = { mousedown: (e: MouseEvent, view: EditorView) => taskClick(e, view), click: (e: MouseEvent, view: EditorView) => taskClick(e, view) };
+
 export const livePreview = ViewPlugin.fromClass(
   class {
     decorations: DecorationSet;
@@ -170,5 +173,5 @@ export const livePreview = ViewPlugin.fromClass(
       }
     }
   },
-  { decorations: (v) => v.decorations, eventHandlers: { mousedown: (e, view) => taskClick(e, view), click: (e, view) => taskClick(e, view) } },
+  { decorations: (v) => v.decorations, eventHandlers: taskHandlers },
 );

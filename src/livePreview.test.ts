@@ -1,9 +1,9 @@
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { EditorSelection, EditorState, type TransactionSpec } from "@codemirror/state";
 import { ensureSyntaxTree } from "@codemirror/language";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { redo, undo, undoDepth } from "@codemirror/commands";
-import { buildDecorations, revealedRanges, taskClick, taskToggle } from "./livePreview";
+import { buildDecorations, livePreview, revealedRanges, taskClick, taskHandlers, taskToggle } from "./livePreview";
 import { createEditorState, setEditableEffect } from "./editor";
 import { decode, encode } from "./doc";
 
@@ -223,6 +223,28 @@ describe("task lists", () => {
 
 const revealedOf = (pos: number) => revealedRanges.of({ from: pos, to: pos });
 
+describe("checkbox widget", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const widgets = (doc: string) => {
+    const state = stateOf(doc, cursor(0));
+    const out: Array<{ toDOM(): HTMLInputElement; ignoreEvent(e?: Event): boolean }> = [];
+    buildDecorations(state, [{ from: 0, to: doc.length }]).between(0, doc.length, (_f, _t, v) => void (v.spec.widget && out.push(v.spec.widget)));
+    return out;
+  };
+  const doc = "x\n\n- [ ] a\n- [x] b\n- [X] c\n";
+  test("toDOM: an unfocusable checkbox showing the source state ([ ] / [x] / [X])", () => {
+    vi.stubGlobal("document", { createElement: (tagName: string) => ({ tagName }) });
+    expect(widgets(doc).map((w) => w.toDOM())).toEqual(
+      [false, true, true].map((checked) => ({ tagName: "input", type: "checkbox", className: "cm-task", checked, tabIndex: -1 })),
+    );
+  });
+  test("forwards its events to the editor (ignoreEvent false), so taskClick sees them", () => {
+    const ws = widgets(doc);
+    expect(ws).toHaveLength(3);
+    for (const w of ws) for (const type of ["mousedown", "click"]) expect(w.ignoreEvent({ type } as Event)).toBe(false);
+  });
+});
+
 describe("task toggle", () => {
   const TEXT = "intro\n\n- [ ] a\n- [x] b\n- [X] c\n";
   const marker = (text: string, letter: string) => text.lastIndexOf("[", text.indexOf(` ${letter}\n`));
@@ -331,6 +353,21 @@ describe("task toggle", () => {
       expect(taskClick(e, t.view)).toBe(true);
       expect(e.preventDefault).toHaveBeenCalled();
       expect(t.dispatched).toEqual([]);
+    });
+    test("the plugin registers the checkbox handlers (CodeMirror routes widget events to them)", () => {
+      // `domEventHandlers` is CodeMirror's internal field for a plugin's `eventHandlers`.
+      expect((livePreview as unknown as { domEventHandlers: unknown }).domEventHandlers).toBe(taskHandlers);
+    });
+    test.each([
+      ["mousedown", TEXT],
+      ["click", TEXT.replace("[ ] a", "[x] a")],
+    ])("registered %s handler routes to taskClick", (type, after) => {
+      const t = setup();
+      t.view.posAtDOM = () => marker(TEXT, "a");
+      const e = event(type, true);
+      expect(taskHandlers[type as "click" | "mousedown"](e, t.view as never)).toBe(true);
+      expect(e.preventDefault).toHaveBeenCalled();
+      expect(t.text()).toBe(after);
     });
     test.each(["mousedown", "click"])("%s elsewhere: not handled", (type) => {
       const t = setup();
