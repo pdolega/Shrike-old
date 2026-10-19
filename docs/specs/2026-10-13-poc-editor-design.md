@@ -23,13 +23,21 @@ Foundation for later AI + MCP work; none of that is in scope here.
 
 | Feature | Behaviour |
 |---|---|
-| Rendered view | Headings (ATX `#` and setext `===`/`---`) sized by level; bold, italic, inline code, links, block quotes, fenced code styled; markdown markers (`#`, `===`, `**`, `*`, `` ` ``, `[]()` syntax and destination/title of labeled links) hidden except on lines containing the cursor/selection. Bare URLs and `<autolinks>` stay visible. |
+| Rendered view | Headings (ATX `#` and setext `===`/`---`) sized by level; bold, italic, strikethrough, inline code, links, block quotes, fenced code styled; markdown markers (`#`, `===`, `**`, `*`, `~~`, `` ` ``, `[]()` syntax and destination/title of labeled links) hidden except on lines containing the cursor/selection. Bare URLs and `<autolinks>` stay visible. GFM task markers drawn as checkboxes (see below). |
 | Source view | Same text, no hiding; light syntax colouring. |
 | Toggle | ⌘/ switches views. Text, cursor, selection, scroll position, undo history unchanged. |
 | New / Open / Save / Save As | ⌘N, ⌘O, ⌘S, ⇧⌘S. Native dialogs (`tauri-plugin-dialog`). Exception: a prompt that must fail closed (#10's Overwrite / Reload / Cancel) is shown by a Rust command (`prompt.rs`, rfd directly), because the plugin maps any unexpected dialog end to the label of its cancel-slot button. |
 | Title + dirty state | Window title `name.md` + `•` when unsaved. |
 | Close guard | Single-window app: closing the window quits. ⌘W, red close button, ⌘Q, Dock → Quit, ⌘N, ⌘O and Finder-open with unsaved changes → Save / Don't Save / Cancel. (Dock Quit depends on Tauri delivering `ExitRequested`; verified manually, documented as a known gap if it doesn't.) |
 | CLI open | `shrike path/to/file.md` (or `open -a Shrike file.md`) opens that file. |
+
+### Strikethrough and task lists (#17)
+
+- Parsed by lang-markdown's GFM (`markdownLanguage`: `Strikethrough`, `TaskList`); no new dependency. Whatever the parser does not call `Strikethrough` / `TaskMarker` (code spans/blocks, unclosed or escaped `~~`, `[ ]` not at item start, `[x](url)`) stays plain text.
+- `~~x~~`: line-through; `~~` follows the marker rule (hidden off the active line, shown on it).
+- Task marker (`[ ]`, `[x]`, `[X]` after `-`/`*`/`+`/`1.`/`1)`, any nesting, in quotes): a checkbox replaces the three characters off the active line; on the active line (cursor, selection, AI preview reveal) the raw marker shows. The list bullet stays visible (lists are not otherwise styled).
+- Click toggles the source: `[ ]` → `[x]`, `[x]`/`[X]` → `[ ]`. One transaction, user event `input.toggle`, its own undo step (`isolateHistory: full`). Selection and focus are not moved; the native checkbox never flips on its own. Frozen / read-only editor: nothing changes. The #14/#15 session filter treats it as any user edit (dropped inside a guarded passage). No keyboard shortcut: on the active line the marker is plain text to edit.
+- Source view: unchanged (no strike style, no checkboxes).
 
 Out of scope: AI, MCP, tables/images widgets, sidebar/multi-file, tabs, autosave, settings UI,
 file associations, cross-platform builds, code signing.
