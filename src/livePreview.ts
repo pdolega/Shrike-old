@@ -1,11 +1,13 @@
-import type { EditorState, Range } from "@codemirror/state";
-import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate } from "@codemirror/view";
+import { Facet, type EditorState, type Range, type TransactionSpec } from "@codemirror/state";
+import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate, WidgetType } from "@codemirror/view";
 import { syntaxTree } from "@codemirror/language";
+import { isolateHistory } from "@codemirror/commands";
 
-const ALWAYS_HIDE = new Set(["HeaderMark", "EmphasisMark", "CodeMark"]);
+const ALWAYS_HIDE = new Set(["HeaderMark", "EmphasisMark", "CodeMark", "StrikethroughMark"]);
 const MARK: Record<string, Decoration> = {
   StrongEmphasis: Decoration.mark({ class: "cm-strong" }),
   Emphasis: Decoration.mark({ class: "cm-em" }),
+  Strikethrough: Decoration.mark({ class: "cm-strike" }),
   InlineCode: Decoration.mark({ class: "cm-icode" }),
   Link: Decoration.mark({ class: "cm-link" }),
 };
@@ -15,10 +17,40 @@ const QUOTE = Decoration.line({ class: "cm-quote" });
 const HIDDEN = Decoration.replace({ hiddenMarker: true });
 const PRIO = { heading: 3, code: 2, quote: 1 } as const;
 
-/** A line is active (markers shown) if any selection range touches it, incl. an empty cursor range.
- *  Checked per visible line, so cost is independent of how many lines the selection spans. */
-function isActive(state: EditorState, line: { from: number; to: number }): boolean {
+/** A GFM task marker (`[ ]`, `[x]`, `[X]`) drawn as a checkbox off the active line. Mouse events
+ *  reach the editor (`taskClick`), which toggles the source instead of the native checkbox. */
+class TaskBox extends WidgetType {
+  constructor(readonly checked: boolean) {
+    super();
+  }
+  eq(other: TaskBox) {
+    return other.checked === this.checked;
+  }
+  toDOM() {
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.className = "cm-task";
+    box.checked = this.checked;
+    box.tabIndex = -1;
+    return box;
+  }
+  ignoreEvent() {
+    return false;
+  }
+}
+const TASK = [false, true].map((checked) => Decoration.replace({ widget: new TaskBox(checked), hiddenMarker: true }));
+
+/** Ranges whose lines show their Markdown syntax as if the cursor were on them: an AI preview
+ *  (#14/#15) draws over the real text, and a hidden marker or link destination would hide what
+ *  it changes. */
+export const revealedRanges = Facet.define<{ from: number; to: number }>({ compareInput: (a, b) => a.from === b.from && a.to === b.to });
+
+/** A line is active (markers shown) if any selection range or revealed range touches it, incl. an
+ *  empty cursor range. Checked per visible line, so cost is independent of how many lines the
+ *  selection spans. */
+function isActive(state: EditorState, revealed: readonly { from: number; to: number }[], line: { from: number; to: number }): boolean {
   for (const r of state.selection.ranges) if (r.from <= line.to && r.to >= line.from) return true;
+  for (const r of revealed) if (r.from <= line.to && r.to >= line.from) return true;
   return false;
 }
 
@@ -27,6 +59,7 @@ export function buildDecorations(
   ranges: readonly { from: number; to: number }[],
 ): DecorationSet {
   const tree = syntaxTree(state);
+  const revealed = state.facet(revealedRanges);
   const inline: Range<Decoration>[] = [];
   const seen = new Set<string>();
   const lineDecos = new Map<number, { deco: Decoration; prio: number }>();
@@ -52,7 +85,7 @@ export function buildDecorations(
   const hide = (a: number, b: number, from: number, to: number) => {
     for (let pos = a; pos < b; ) {
       const line = state.doc.lineAt(pos);
-      if (!isActive(state, line)) add(HIDDEN, Math.max(pos, from), Math.min(b, line.to, to), "hide");
+      if (!isActive(state, revealed, line)) add(HIDDEN, Math.max(pos, from), Math.min(b, line.to, to), "hide");
       pos = line.to + 1;
     }
   };
@@ -73,7 +106,10 @@ export function buildDecorations(
         const mark = MARK[name];
         if (mark) add(mark, Math.max(node.from, from), Math.min(node.to, to), name);
 
-        if (ALWAYS_HIDE.has(name)) {
+        if (name === "TaskMarker") {
+          if (node.from >= from && node.to <= to && !isActive(state, revealed, state.doc.lineAt(node.from)))
+            add(TASK[state.sliceDoc(node.from + 1, node.from + 2) === " " ? 0 : 1], node.from, node.to, "task");
+        } else if (ALWAYS_HIDE.has(name)) {
           let end = node.to;
           if (name === "HeaderMark" && state.sliceDoc(end, end + 1) === " ") end++;
           hide(node.from, end, from, to);
@@ -96,6 +132,31 @@ export function buildDecorations(
   return Decoration.set(out, true);
 }
 
+/** The toggle of the task marker starting at `pos` (`[ ]` ↔ `[x]`, `[X]` → `[ ]`): one isolated undo
+ *  step, selection only mapped. Null when `pos` is not a task marker or the editor is read-only. */
+export function taskToggle(state: EditorState, pos: number): TransactionSpec | null {
+  if (state.readOnly) return null;
+  const node = syntaxTree(state).resolveInner(pos, 1);
+  if (node.name !== "TaskMarker" || node.from !== pos) return null;
+  const insert = state.sliceDoc(pos + 1, pos + 2) === " " ? "x" : " ";
+  return { changes: { from: pos + 1, to: pos + 2, insert }, userEvent: "input.toggle", annotations: isolateHistory.of("full") };
+}
+
+type TaskView = { state: EditorState; dispatch(spec: TransactionSpec): void; posAtDOM(node: Node): number };
+
+/** Mouse on a task checkbox: the editor never moves the selection or focus there (mousedown) and
+ *  the native checkbox never flips (click); the click toggles the source. */
+export function taskClick(e: MouseEvent, view: TaskView): boolean {
+  const box = (e.target as Element | null)?.closest?.(".cm-task");
+  if (!box) return false;
+  e.preventDefault();
+  if (e.type === "click") {
+    const spec = taskToggle(view.state, view.posAtDOM(box));
+    if (spec) view.dispatch(spec);
+  }
+  return true;
+}
+
 export const livePreview = ViewPlugin.fromClass(
   class {
     decorations: DecorationSet;
@@ -103,10 +164,11 @@ export const livePreview = ViewPlugin.fromClass(
       this.decorations = buildDecorations(view.state, view.visibleRanges);
     }
     update(u: ViewUpdate) {
-      if (u.docChanged || u.viewportChanged || u.selectionSet || syntaxTree(u.state) !== syntaxTree(u.startState)) {
+      const revealed = u.state.facet(revealedRanges) !== u.startState.facet(revealedRanges);
+      if (u.docChanged || u.viewportChanged || u.selectionSet || revealed || syntaxTree(u.state) !== syntaxTree(u.startState)) {
         this.decorations = buildDecorations(u.state, u.view.visibleRanges);
       }
     }
   },
-  { decorations: (v) => v.decorations },
+  { decorations: (v) => v.decorations, eventHandlers: { mousedown: (e, view) => taskClick(e, view), click: (e, view) => taskClick(e, view) } },
 );

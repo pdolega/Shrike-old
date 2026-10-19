@@ -1,10 +1,13 @@
-import { describe, expect, test } from "vitest";
-import { EditorSelection, EditorState } from "@codemirror/state";
+import { describe, expect, test, vi } from "vitest";
+import { EditorSelection, EditorState, type TransactionSpec } from "@codemirror/state";
 import { ensureSyntaxTree } from "@codemirror/language";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
-import { buildDecorations } from "./livePreview";
+import { redo, undo, undoDepth } from "@codemirror/commands";
+import { buildDecorations, revealedRanges, taskClick, taskToggle } from "./livePreview";
+import { createEditorState, setEditableEffect } from "./editor";
+import { decode, encode } from "./doc";
 
-type D = { from: number; to: number; cls?: string; hidden: boolean };
+type D = { from: number; to: number; cls?: string; hidden: boolean; checked?: boolean };
 
 function stateOf(doc: string, selection: EditorSelection) {
   const state = EditorState.create({
@@ -19,7 +22,8 @@ function decos(doc: string, selection: EditorSelection, ranges?: { from: number;
   const state = stateOf(doc, selection);
   const out: D[] = [];
   buildDecorations(state, ranges ?? [{ from: 0, to: state.doc.length }]).between(0, state.doc.length, (from, to, v) => {
-    out.push({ from, to, cls: v.spec.class, hidden: !!v.spec.hiddenMarker });
+    const checked = (v.spec.widget as { checked?: boolean } | undefined)?.checked;
+    out.push({ from, to, cls: v.spec.class, hidden: !!v.spec.hiddenMarker, ...(checked === undefined ? {} : { checked }) });
   });
   return out;
 }
@@ -109,6 +113,231 @@ describe("links", () => {
   test("[text](url) still hides syntax", () => {
     const doc = "x\n\n[text](url)\n";
     expect(hiddenText(doc, decos(doc, cursor(0)))).toEqual(["[", "](url)"]);
+  });
+});
+
+describe("strikethrough", () => {
+  test("styled, `~~` hidden off the cursor line", () => {
+    const doc = "x\n\na ~~gone~~ b\n";
+    const ds = decos(doc, cursor(0));
+    expect(hiddenText(doc, ds)).toEqual(["~~", "~~"]);
+    const s = ds.find((d) => d.cls === "cm-strike")!;
+    expect(doc.slice(s.from, s.to)).toBe("~~gone~~");
+  });
+  test("`~~` shown on the cursor line, still styled", () => {
+    const doc = "x\n\na ~~gone~~ b\n";
+    const ds = decos(doc, cursor(doc.indexOf("b\n")));
+    expect(hiddenText(doc, ds)).toEqual([]);
+    expect(ds.some((d) => d.cls === "cm-strike")).toBe(true);
+  });
+  test("multi-line strikethrough: only the off-cursor line's marker is hidden", () => {
+    const doc = "~~one\ntwo~~\n";
+    expect(hiddenText(doc, decos(doc, cursor(doc.indexOf("two"))))).toEqual(["~~"]);
+    expect(decos(doc, cursor(doc.indexOf("two"))).find((d) => d.hidden)!.from).toBe(0);
+  });
+  test("nested in emphasis and links: every marker hidden, label text kept", () => {
+    const doc = "x\n\n**~~a~~** [~~b~~](u)\n";
+    expect(hiddenText(doc, decos(doc, cursor(0)))).toEqual(["**", "~~", "~~", "**", "[", "~~", "~~", "](u)"]);
+  });
+  test.each([
+    ["inline code", "`~~a~~`", ["`", "`"]],
+    ["unclosed", "~~open", []],
+    ["single tildes", "~a~ and ~b", []],
+    ["escaped", "\\~~a~~", []],
+    ["spaced", "~~ a ~~", []],
+  ])("never hides real text: %s", (_, src, hidden) => {
+    const doc = `x\n\n${src}\n`;
+    const ds = decos(doc, cursor(0));
+    expect(hiddenText(doc, ds)).toEqual(hidden);
+    expect(ds.some((d) => d.cls === "cm-strike")).toBe(false);
+  });
+  test.each(["```\n~~a~~\n```", "~~~\n~~a~~\n~~~", "    ~~a~~"])("never hides real text in a code block: %j", (src) => {
+    const doc = `x\n\n${src}\n`;
+    const ds = decos(doc, cursor(0));
+    expect(hiddenText(doc, ds).filter((t) => t === "~~")).toEqual([]);
+    expect(ds.some((d) => d.cls === "cm-strike")).toBe(false);
+  });
+});
+
+describe("task lists", () => {
+  const boxes = (doc: string, ds: D[]) => ds.filter((d) => d.checked !== undefined).map((d) => [doc.slice(d.from, d.to), d.checked]);
+  test.each([
+    ["- [ ] a", false],
+    ["- [x] a", true],
+    ["- [X] a", true],
+    ["* [ ] a", false],
+    ["+ [x] a", true],
+    ["1. [ ] a", false],
+    ["2) [x] a", true],
+    ["> - [ ] a", false],
+  ])("%s: marker drawn as a checkbox off the cursor line", (src, checked) => {
+    const doc = `x\n\n${src}\n`;
+    const ds = decos(doc, cursor(0));
+    expect(boxes(doc, ds)).toEqual([[src.match(/\[.\]/)![0], checked]]);
+    expect(hiddenText(doc, ds).filter((t) => t !== ">")).toEqual([src.match(/\[.\]/)![0]]);
+  });
+  test("cursor line shows the raw marker (no checkbox)", () => {
+    const doc = "x\n\n- [ ] a\n- [x] b\n";
+    const ds = decos(doc, cursor(doc.indexOf("a\n")));
+    expect(boxes(doc, ds)).toEqual([["[x]", true]]);
+  });
+  test("a revealed range shows the raw marker", () => {
+    const doc = "x\n\n- [ ] a\n";
+    const state = EditorState.create({ doc, extensions: [markdown({ base: markdownLanguage }), revealedOf(doc.indexOf("a"))] });
+    ensureSyntaxTree(state, doc.length, 5000);
+    let n = 0;
+    buildDecorations(state, [{ from: 0, to: doc.length }]).between(0, doc.length, () => void n++);
+    expect(n).toBe(0);
+  });
+  test("nested lists: each task gets its own checkbox", () => {
+    const doc = "x\n\n- [ ] a\n  - [x] b\n    1. [ ] c\n";
+    expect(boxes(doc, decos(doc, cursor(0)))).toEqual([["[ ]", false], ["[x]", true], ["[ ]", false]]);
+  });
+  test.each([
+    ["not at item start", "- a [ ] b"],
+    ["a link", "- [x](u)"],
+    ["a reference", "- [x][r]\n\n[r]: u"],
+    ["no text after", "- [ ]"],
+    ["no list", "[ ] a"],
+    ["no space inside", "- [] a"],
+    ["other letter", "- [y] a"],
+    ["inline code", "- `[ ]` a"],
+    ["escaped", "- \\[ ] a"],
+  ])("never hides real text: %s", (_, src) => {
+    const doc = `x\n\n${src}\n`;
+    const ds = decos(doc, cursor(0));
+    expect(boxes(doc, ds)).toEqual([]);
+    expect(hiddenText(doc, ds).filter((t) => t.includes("[ ]") || t.includes("[x]"))).toEqual([]);
+  });
+  test.each(["```\n- [ ] a\n```", "~~~\n- [x] a\n~~~"])("never a checkbox in a code block: %j", (src) => {
+    const doc = `x\n\n${src}\n`;
+    expect(boxes(doc, decos(doc, cursor(0)))).toEqual([]);
+  });
+  test("a checkbox is never clipped by a visible range", () => {
+    const doc = "x\n\n- [ ] a\n";
+    const at = doc.indexOf("[");
+    expect(boxes(doc, decos(doc, cursor(0), [{ from: at + 1, to: doc.length }]))).toEqual([]);
+    expect(boxes(doc, decos(doc, cursor(0), [{ from: at, to: at + 3 }]))).toEqual([["[ ]", false]]);
+  });
+});
+
+const revealedOf = (pos: number) => revealedRanges.of({ from: pos, to: pos });
+
+describe("task toggle", () => {
+  const TEXT = "intro\n\n- [ ] a\n- [x] b\n- [X] c\n";
+  const marker = (text: string, letter: string) => text.lastIndexOf("[", text.indexOf(` ${letter}\n`));
+  function setup(text = TEXT) {
+    let state = createEditorState(text, "rendered", undefined);
+    state = state.update({ selection: { anchor: 2 } }).state;
+    ensureSyntaxTree(state, state.doc.length, 5000);
+    const dispatched: TransactionSpec[] = [];
+    const view = {
+      get state() { return state; },
+      dispatch: (spec: TransactionSpec) => { dispatched.push(spec); state = state.update(spec).state; },
+      posAtDOM: () => 0,
+      set: (s: EditorState) => void (state = s),
+    };
+    const run = (cmd: typeof undo) => cmd({ state, dispatch: (tr) => void (state = tr.state) });
+    return { view, dispatched, run, text: () => state.doc.toString() };
+  }
+
+  test.each([
+    ["a", "- [x] a"],
+    ["b", "- [ ] b"],
+    ["c", "- [ ] c"],
+  ])("toggles %s: only the marker letter changes", (letter, line) => {
+    const t = setup();
+    const pos = marker(TEXT, letter);
+    const spec = taskToggle(t.view.state, pos)!;
+    t.view.dispatch(spec);
+    const lines = TEXT.split("\n");
+    expect(t.text()).toBe(lines.map((l) => (l.endsWith(` ${letter}`) ? line : l)).join("\n"));
+    expect(t.view.state.selection.main.head).toBe(2);
+  });
+  test("one transaction, user event input.toggle, one undo step; undo/redo", () => {
+    const t = setup();
+    const depth = undoDepth(t.view.state);
+    t.view.dispatch(taskToggle(t.view.state, marker(TEXT, "a"))!);
+    t.view.dispatch(taskToggle(t.view.state, marker(TEXT, "a"))!); // quick second click: its own step
+    expect(t.dispatched).toHaveLength(2);
+    expect(t.dispatched[0].userEvent).toBe("input.toggle");
+    expect(undoDepth(t.view.state)).toBe(depth + 2);
+    t.run(undo);
+    expect(t.text()).toBe(TEXT.replace("[ ] a", "[x] a"));
+    t.run(undo);
+    expect(t.text()).toBe(TEXT);
+    expect(t.view.state.selection.main.head).toBe(2);
+    t.run(redo);
+    expect(t.text()).toBe(TEXT.replace("[ ] a", "[x] a"));
+  });
+  test("typing right after a toggle is a separate undo step (the toggle is isolated)", () => {
+    const t = setup();
+    const pos = marker(TEXT, "a");
+    t.view.dispatch(taskToggle(t.view.state, pos)!);
+    t.view.dispatch({ changes: { from: pos + 2, insert: "y" }, userEvent: "input.type" });
+    t.run(undo);
+    expect(t.text()).toBe(TEXT.replace("[ ] a", "[x] a"));
+  });
+  test("not a task marker: null, nothing changes", () => {
+    const text = "- a [ ] b\n- [x](u)\n- [ ] c\n";
+    const t = setup(text);
+    expect(taskToggle(t.view.state, text.indexOf("[ ] b"))).toBeNull();
+    expect(taskToggle(t.view.state, text.indexOf("[x](u)"))).toBeNull();
+    expect(taskToggle(t.view.state, text.indexOf("[ ] c") + 1)).toBeNull();
+    expect(taskToggle(t.view.state, text.indexOf(" c"))).toBeNull();
+    expect(taskToggle(t.view.state, text.indexOf("[ ] c"))).not.toBeNull();
+  });
+  test("frozen editor: no toggle", () => {
+    const t = setup();
+    t.view.set(t.view.state.update({ effects: setEditableEffect(false) }).state);
+    expect(taskToggle(t.view.state, marker(TEXT, "a"))).toBeNull();
+  });
+  test("CRLF-loaded document: toggles in place, saved with its CRLF", () => {
+    const { text, format } = decode("- [ ] a\r\n- [x] b\r\n");
+    const t = setup(text);
+    t.view.dispatch(taskToggle(t.view.state, 2)!);
+    t.view.dispatch(taskToggle(t.view.state, text.indexOf("[x]"))!);
+    expect(encode(t.text(), format)).toBe("- [x] a\r\n- [ ] b\r\n");
+  });
+
+  describe("taskClick", () => {
+    const event = (type: string, box: boolean) => {
+      const target = { closest: (sel: string) => (box && sel === ".cm-task" ? target : null) };
+      return { type, target, preventDefault: vi.fn() } as unknown as MouseEvent & { preventDefault: ReturnType<typeof vi.fn> };
+    };
+    test("mousedown on a checkbox: handled (no selection move, no focus), no change", () => {
+      const t = setup();
+      t.view.posAtDOM = () => marker(TEXT, "a");
+      const e = event("mousedown", true);
+      expect(taskClick(e, t.view)).toBe(true);
+      expect(e.preventDefault).toHaveBeenCalled();
+      expect(t.dispatched).toEqual([]);
+    });
+    test("click on a checkbox toggles the marker at its position; native toggle prevented", () => {
+      const t = setup();
+      t.view.posAtDOM = () => marker(TEXT, "b");
+      const e = event("click", true);
+      expect(taskClick(e, t.view)).toBe(true);
+      expect(e.preventDefault).toHaveBeenCalled();
+      expect(t.dispatched).toHaveLength(1);
+      expect(t.text()).toBe(TEXT.replace("[x] b", "[ ] b"));
+      expect(t.view.state.selection.main.head).toBe(2);
+    });
+    test("click on a frozen editor's checkbox: handled, nothing dispatched, native toggle prevented", () => {
+      const t = setup();
+      t.view.set(t.view.state.update({ effects: setEditableEffect(false) }).state);
+      t.view.posAtDOM = () => marker(TEXT, "a");
+      const e = event("click", true);
+      expect(taskClick(e, t.view)).toBe(true);
+      expect(e.preventDefault).toHaveBeenCalled();
+      expect(t.dispatched).toEqual([]);
+    });
+    test.each(["mousedown", "click"])("%s elsewhere: not handled", (type) => {
+      const t = setup();
+      const e = event(type, false);
+      expect(taskClick(e, t.view)).toBe(false);
+      expect(e.preventDefault).not.toHaveBeenCalled();
+    });
   });
 });
 
