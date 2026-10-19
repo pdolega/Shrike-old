@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import { EditorSelection, EditorState, type TransactionSpec } from "@codemirror/state";
+import type { WidgetType } from "@codemirror/view";
 import { ensureSyntaxTree } from "@codemirror/language";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { redo, undo, undoDepth } from "@codemirror/commands";
@@ -124,6 +126,10 @@ describe("strikethrough", () => {
     const s = ds.find((d) => d.cls === "cm-strike")!;
     expect(doc.slice(s.from, s.to)).toBe("~~gone~~");
   });
+  test("stylesheet: .cm-strike draws a line through", () => {
+    const css = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+    expect(css).toMatch(/^\.cm-strike \{ text-decoration: line-through; \}$/m);
+  });
   test("`~~` shown on the cursor line, still styled", () => {
     const doc = "x\n\na ~~gone~~ b\n";
     const ds = decos(doc, cursor(doc.indexOf("b\n")));
@@ -238,6 +244,22 @@ describe("checkbox widget", () => {
       [false, true, true].map((checked) => ({ tagName: "input", type: "checkbox", className: "cm-task", checked, tabIndex: -1 })),
     );
   });
+  test("a toggled marker redraws: unchecked and checked widgets are unequal both ways (eq)", () => {
+    const text = "x\n\n- [ ] a\n";
+    const before = stateOf(text, cursor(0));
+    const after = before.update(taskToggle(before, text.indexOf("[ ]"))!).state;
+    ensureSyntaxTree(after, after.doc.length, 5000);
+    const widgetOf = (s: EditorState) => {
+      const ws: WidgetType[] = [];
+      buildDecorations(s, [{ from: 0, to: s.doc.length }]).between(0, s.doc.length, (_f, _t, v) => void (v.spec.widget && ws.push(v.spec.widget)));
+      expect(ws).toHaveLength(1);
+      return ws[0];
+    };
+    const unchecked = widgetOf(before), checked = widgetOf(after);
+    expect(unchecked.eq(checked)).toBe(false);
+    expect(checked.eq(unchecked)).toBe(false);
+    expect(unchecked.eq(widgetOf(before))).toBe(true);
+  });
   test("forwards its events to the editor (ignoreEvent false), so taskClick sees them", () => {
     const ws = widgets(doc);
     expect(ws).toHaveLength(3);
@@ -291,6 +313,17 @@ describe("task toggle", () => {
     expect(t.view.state.selection.main.head).toBe(2);
     t.run(redo);
     expect(t.text()).toBe(TEXT.replace("[ ] a", "[x] a"));
+  });
+  test.each([
+    ["forward", 1, 4],
+    ["reversed", 4, 1],
+  ])("a %s selection on another line is kept as is", (_, anchor, head) => {
+    const t = setup();
+    t.view.set(t.view.state.update({ selection: EditorSelection.single(anchor, head) }).state);
+    const sel = t.view.state.selection;
+    t.view.dispatch(taskToggle(t.view.state, marker(TEXT, "a"))!);
+    expect(t.text()).toBe(TEXT.replace("[ ] a", "[x] a"));
+    expect(t.view.state.selection.eq(sel)).toBe(true);
   });
   test("typing right after a toggle is a separate undo step (the toggle is isolated)", () => {
     const t = setup();
