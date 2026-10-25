@@ -9,6 +9,8 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     let app_menu = SubmenuBuilder::new(app, "Shrike")
         .about(None)
         .separator()
+        .item(&MenuItemBuilder::with_id("ai_key", "AI API Key…").build(app)?)
+        .separator()
         .hide()
         .hide_others()
         .show_all()
@@ -41,4 +43,50 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .item(&item(app, "toggle_view", "Toggle Source View", "CmdOrCtrl+/")?)
         .build()?;
     Menu::with_items(app, &[&app_menu, &file, &edit, &view])
+}
+
+#[cfg(test)]
+mod tests {
+    /// Ids of the custom items in `build` (from the source: building the real menu needs the main
+    /// thread): every `item(app, "<id>", …)` and `with_id("<id>", …)`.
+    fn native_ids() -> Vec<String> {
+        let src = include_str!("menu.rs");
+        let src = &src[src.find("pub fn build").unwrap()..src.find("#[cfg(test)]").unwrap()];
+        let mut ids = Vec::new();
+        for pat in ["item(app, \"", "with_id(\""] {
+            for (i, _) in src.match_indices(pat) {
+                let rest = &src[i + pat.len()..];
+                ids.push(rest[..rest.find('"').unwrap()].to_owned());
+            }
+        }
+        ids.sort();
+        ids
+    }
+
+    /// Keys of main.ts's `actions` table, which runs a "menu" event's id.
+    fn frontend_actions() -> Vec<String> {
+        let src = include_str!("../../src/main.ts");
+        let start = src.find("const actions: Record<string").expect("actions table in main.ts");
+        let body = &src[start..];
+        let body = &body[body.find('{').unwrap() + 1..body.find("\n    };").unwrap()];
+        let mut keys: Vec<String> = body
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim();
+                let key = l.split([':', ',']).next()?.trim();
+                (!key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then(|| key.to_owned())
+            })
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// Codex R4-06: every menu item's id has a frontend action and every action a menu item, so a
+    /// renamed id can't leave a menu item that silently does nothing.
+    #[test]
+    fn menu_ids_and_frontend_actions_match() {
+        let native = native_ids();
+        assert!(native.contains(&"ai_key".to_owned()), "{native:?}");
+        assert_eq!(native, frontend_actions());
+    }
 }

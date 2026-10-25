@@ -1,3 +1,4 @@
+pub mod ai;
 mod fdcheck;
 mod files;
 pub mod mcp;
@@ -6,6 +7,7 @@ mod images;
 mod menu;
 mod prompt;
 mod recovery;
+mod sync;
 mod terminate;
 mod umask;
 
@@ -74,6 +76,10 @@ fn page_load<R: Runtime, M: Manager<R>>(m: &M, event: tauri::webview::PageLoadEv
     if let Some(frontend) = m.try_state::<Arc<mcp::frontend::Frontend>>() {
         frontend.set_ready(false);
     }
+    // Nobody is left waiting for in-flight AI requests: abort them.
+    if let Some(ai) = m.try_state::<Arc<ai::service::Ai>>() {
+        ai.cancel_all();
+    }
 }
 
 /// Prints launch-to-editable time when SHRIKE_TIMING is set (one call at boot; never on keystrokes).
@@ -118,6 +124,12 @@ commands![
     mark_ready,
     mcp::frontend::mcp_reply,
     mcp::frontend::mcp_ready,
+    ai::commands::ai_request,
+    ai::commands::ai_cancel,
+    ai::commands::ai_page,
+    ai::commands::ai_key_status,
+    ai::commands::ai_key_set,
+    ai::commands::ai_key_clear,
 ];
 
 /// The app's managed state (all but [`NativeHandle`], which needs the built app). Shared with a
@@ -156,6 +168,14 @@ pub fn run() {
 
     app.manage(NativeHandle(Box::new(terminate::AppNative::new(app.handle().clone()))));
     app.manage(recovery::Store::new(recovery::store_dir_for(app.handle())));
+    // AI (#12): without it (HTTP client setup failed) the editor runs; AI commands then fail to find
+    // their state, which the webview reports as `internal`.
+    match ai::app_service() {
+        Ok(service) => {
+            app.manage(Arc::new(service));
+        }
+        Err(e) => eprintln!("shrike: AI disabled: {}", e.message),
+    }
     let frontend = Arc::new(mcp::frontend::Frontend::new(Box::new(mcp::frontend::TauriWebview(app.handle().clone()))));
     app.manage(frontend.clone());
     // MCP endpoint (#9): bound here, before the event loop runs any webview command (the bind's
@@ -237,6 +257,19 @@ pub(crate) mod ipc_test {
         got
     }
 
+    /// An IPC call of `cmd` from the main page, as the webview sends it.
+    pub fn request(cmd: &str, body: serde_json::Value) -> InvokeRequest {
+        InvokeRequest {
+            cmd: cmd.into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: "tauri://localhost".parse().unwrap(),
+            body: InvokeBody::Json(body),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_string(),
+        }
+    }
+
     /// [`invoke`], handing back the still-running app to inspect afterwards.
     pub fn invoke_keeping(
         builder: tauri::Builder<MockRuntime>,
@@ -245,16 +278,7 @@ pub(crate) mod ipc_test {
     ) -> (tauri::App<MockRuntime>, Result<serde_json::Value, serde_json::Value>) {
         let app = builder.invoke_handler(crate::handlers()).build(mock_context(noop_assets())).unwrap();
         let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
-        let req = InvokeRequest {
-            cmd: cmd.into(),
-            callback: CallbackFn(0),
-            error: CallbackFn(1),
-            url: "tauri://localhost".parse().unwrap(),
-            body: InvokeBody::Json(body),
-            headers: Default::default(),
-            invoke_key: INVOKE_KEY.to_string(),
-        };
-        let got = get_ipc_response(&webview, req).map(|b| b.deserialize::<serde_json::Value>().unwrap());
+        let got = get_ipc_response(&webview, request(cmd, body)).map(|b| b.deserialize::<serde_json::Value>().unwrap());
         (app, got)
     }
 }
