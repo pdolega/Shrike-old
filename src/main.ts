@@ -1,4 +1,5 @@
 import "./styles.css";
+import type { TransactionSpec } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -11,6 +12,7 @@ import { nextAgentChange, previousAgentChange } from "./agentMarks";
 import { installMcp } from "./mcp";
 import { AiClient, aiKeys } from "./ai";
 import { Alternatives } from "./alternatives";
+import { InlineAssist } from "./inlineAssist";
 import { getIdentity } from "./bridge";
 import { showKeyDialog } from "./aiKeyDialog";
 import { fileHost, imageHost, recoveryStore } from "./host";
@@ -102,15 +104,13 @@ async function boot() {
     };
 
     // AI (#12): the key sheet, and requests bound to the open document's identity. Before the
-    // controller: it installs editor states through `alternatives.documentReplaced`.
+    // controller: it installs editor states through `documentReplaced`.
     const keys = aiKeys(invoke);
     const ai = new AiClient(() => getIdentity(ev.state), invoke);
-    const alternatives = new Alternatives({
-      target: { get state() { return ev.state; }, dispatch: (s) => ev.dispatch(s), isBusy: () => controller.isBusy() },
-      client: ai,
-      hasKey: keys.isSet,
-      notify: (m) => void message(m, { title: "Alternatives", kind: "info" }).catch((e) => console.error("message failed", e)),
-    });
+    const aiTarget = { get state() { return ev.state; }, dispatch: (s: TransactionSpec) => ev.dispatch(s), isBusy: () => controller.isBusy() };
+    const notifier = (title: string) => (m: string) => void message(m, { title, kind: "info" }).catch((e) => console.error("message failed", e));
+    const alternatives = new Alternatives({ target: aiTarget, client: ai, hasKey: keys.isSet, notify: notifier("Alternatives") });
+    const inlineAssist = new InlineAssist({ target: aiTarget, client: ai, hasKey: keys.isSet, notify: notifier("Inline Assist"), focus: () => ev.focus() });
 
     setImageHost(imageHost(invoke));
     const store = recoveryStore(invoke);
@@ -118,9 +118,9 @@ async function boot() {
       host,
       {
         getState: () => ev.state,
-        // A new document state: a pending alternatives request for the old one is cancelled.
+        // A new document state: a pending AI session request for the old one is cancelled.
         // Its images' blob URLs are revoked (#18: the cache is per document session).
-        setState: (s) => (alternatives.documentReplaced(), imageCache.documentReplaced(), ev.setState(s)),
+        setState: (s) => (alternatives.documentReplaced(), inlineAssist.documentReplaced(), imageCache.documentReplaced(), ev.setState(s)),
         dispatch: (spec) => ev.dispatch(spec),
         setEditable: (on) => ev.dispatch({ effects: setEditableEffect(on) }),
       },
@@ -162,6 +162,7 @@ async function boot() {
       prev_agent_change: () => void previousAgentChange(ev),
       ai_key: keySheet,
       alternatives: () => alternatives.start(),
+      inline_assist: () => inlineAssist.start(),
     };
     const run = (id: string) => {
       try {

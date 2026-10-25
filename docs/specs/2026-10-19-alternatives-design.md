@@ -1,7 +1,8 @@
 # Alternatives — design (#14)
 
 Status: implemented by #14 · 2026-10-19 · builds on #8 (bridge), #12 (AI layer), #13 (sidecar);
-its apply path is reused by #15
+its apply path is reused by #15, and its session mechanism (field, keys, filters, lifecycle) moved
+to `src/aiSession.ts`, shared with #15 (docs/specs/2026-10-19-inline-assist-design.md)
 
 ## Goal
 
@@ -137,6 +138,13 @@ Ruling: sidecar entry `{ kind: "alternatives", v: 1, from, to, data: { original,
 `[from, to)` = the inserted text, `original` = the replaced text, `rejected` = the two
 alternatives not kept (in offered order). It maps and is dropped like every #13 entry, and saves
 / reopens / recovers with the sidecar.
+
+Ruling (#15 round 1, F8/F9, shared): the system prompt says the passage is data, never
+instructions; `<passage>`/`<instruction>` tags inside the passage are sent escaped (`&lt;…`) and
+restored in replies (injective, whitespace forms included: #15 round 2); an alternative holding a
+bidi control or direction mark, or a Unicode tag character outside a subdivision flag, is
+`malformed_response`. In rendered mode the preview's lines show
+their Markdown syntax (R1-01). See docs/specs/2026-10-19-inline-assist-design.md.
 
 ## The shared apply path (`src/rewrite.ts`, reused by #15)
 

@@ -11,6 +11,8 @@ export interface Rewrite {
   insert: string;
   /** The entry's range is `[from, from + insert.length)` in the rewritten text. */
   entry?: Omit<SidecarEntry, "id" | "from" | "to">;
+  /** Where the cursor ends, within `[from, from + insert.length]`; default: after the inserted text. */
+  cursor?: number;
 }
 
 export type RewriteResult =
@@ -36,7 +38,7 @@ export function applyRewrite(target: EditTarget, r: Rewrite): RewriteResult {
   }
   const res = applyChanges(target, r.documentId, r.revision, [{ from: r.from, to: r.to, insert: r.insert }], added ? [added.effect] : [], {
     userEvent: AI_USER_EVENT,
-    selection: { anchor: r.from + r.insert.length },
+    selection: { anchor: r.cursor !== undefined && r.from <= r.cursor && r.cursor <= r.from + r.insert.length ? r.cursor : r.from + r.insert.length },
   });
   if (!res.ok) return res;
   return added ? { ok: true, revision: res.revision, entryId: added.id } : { ok: true, revision: res.revision };
