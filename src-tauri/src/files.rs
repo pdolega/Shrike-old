@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime, Window};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 
-use crate::grants::{parent_dir, Checked, FileId, Grants, Op};
+use crate::grants::{parent_dir, sidecar_of, Checked, FileId, Grants, Op};
+use crate::sidecar::{self, SidecarRead};
 
 fn decode(bytes: Vec<u8>, path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8 text.", path.display()))
@@ -20,11 +21,12 @@ pub(crate) fn baseline(m: &fs::Metadata) -> String {
     format!("{}:{}:{}.{:09}:{}", m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.size())
 }
 
-/// A text file as read, with the baseline its next save is checked against.
+/// A text file as read, with the baseline its next save is checked against and its sidecar (#13).
 #[derive(Serialize, Debug)]
 pub struct Loaded {
     pub text: String,
     pub baseline: String,
+    pub sidecar: SidecarRead,
 }
 
 /// Why a checked save didn't write: the file at the target no longer matches the baseline.
@@ -35,11 +37,17 @@ pub enum Conflict {
     Deleted,
 }
 
-/// What a save did. `Saved`: the document's new path (as the frontend stores it) and its baseline.
+/// What a save did. `Saved`: the document's new path (as the frontend stores it) and its baseline;
+/// `sidecar_error`: the text was written but its sidecar (#13) wasn't, so the document isn't saved.
 #[derive(Serialize, Debug, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum Written {
-    Saved { path: String, baseline: String },
+    Saved {
+        path: String,
+        baseline: String,
+        #[serde(rename = "sidecarError", skip_serializing_if = "Option::is_none")]
+        sidecar_error: Option<String>,
+    },
     Changed,
     Deleted,
 }
@@ -82,7 +90,18 @@ fn conflict(entry: Option<&fs::Metadata>, expected: &str) -> Option<Conflict> {
 /// Residual: a change between that last check and the rename is overwritten (closing it needs
 /// locking; out of scope). Returns the written file's identity and baseline.
 fn write_at(target: &Path, contents: &str, expected: Option<&str>) -> Result<WriteOutcome, String> {
-    write_at_with(target, contents, expected, || {}, |tmp, target| tmp.persist(target))
+    write_at_mode(target, contents, expected, |existing| existing.unwrap_or_else(crate::umask::new_file_mode))
+}
+
+/// [`write_at`] with the written file's mode chosen by `mode` from the existing file's (None: a
+/// new file). `write_at` keeps the existing mode, [`crate::umask::new_file_mode`] for a new file.
+pub(crate) fn write_at_mode(
+    target: &Path,
+    contents: &str,
+    expected: Option<&str>,
+    mode: impl FnOnce(Option<u32>) -> u32,
+) -> Result<WriteOutcome, String> {
+    write_at_with(target, contents, expected, mode, || {}, |tmp, target| tmp.persist(target))
 }
 
 /// The rename step of a save: `NamedTempFile::persist`, or (tests) persist plus another process's
@@ -95,6 +114,7 @@ fn write_at_with(
     target: &Path,
     contents: &str,
     expected: Option<&str>,
+    mode: impl FnOnce(Option<u32>) -> u32,
     before_rename: impl FnOnce(),
     persist: impl FnOnce(tempfile::NamedTempFile, &Path) -> PersistResult,
 ) -> Result<WriteOutcome, String> {
@@ -112,13 +132,10 @@ fn write_at_with(
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(fail)?;
     tmp.write_all(contents.as_bytes()).map_err(fail)?;
     tmp.as_file().sync_all().map_err(fail)?;
-    let perms = match existing {
-        Some(meta) => meta.permissions(),
-        // New file: NamedTempFile is 0600; use the mode the umask allows.
-        None => {
-            use std::os::unix::fs::PermissionsExt;
-            fs::Permissions::from_mode(crate::umask::new_file_mode())
-        }
+    // NamedTempFile is 0600: give it the chosen mode (by default the existing file's, or the umask's).
+    let perms = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::Permissions::from_mode(mode(existing.as_ref().map(|m| m.permissions().mode() & 0o7777)))
     };
     tmp.as_file().set_permissions(perms).map_err(fail)?;
     // The temp file's own state, before the rename (which keeps dev/ino/mtime/size): stat after it
@@ -138,6 +155,7 @@ fn write_at_with(
 /// (device, inode) as at check time, then read from that descriptor. Residual (out of scope): a
 /// same-uid process swapping a *parent directory* between check and open; the webview can't.
 /// The baseline is taken before reading, so a write racing the read makes the next save prompt.
+/// Then the file's sidecar (#13), which never fails the read.
 pub fn read_checked(c: &Checked) -> Result<Loaded, String> {
     let shown = c.path.display();
     let fail = |e: std::io::Error| format!("Could not read {shown}: {e}");
@@ -153,7 +171,9 @@ pub fn read_checked(c: &Checked) -> Result<Loaded, String> {
     }
     let mut bytes = Vec::new();
     f.read_to_end(&mut bytes).map_err(fail)?;
-    Ok(Loaded { text: decode(bytes, &c.path)?, baseline: baseline(&meta) })
+    let text = decode(bytes, &c.path)?;
+    let sidecar = sidecar::read_beside(&c.path, text.as_bytes());
+    Ok(Loaded { text, baseline: baseline(&meta), sidecar })
 }
 
 /// Write the checked canonical path itself (no re-resolution), so a target swapped for a symlink
@@ -169,13 +189,25 @@ pub fn load_granted(grants: &Grants, path: &Path) -> Result<Loaded, String> {
 
 /// Write `path` if granted, unless `expected` is given and the file there no longer matches it.
 /// Saved: the document's new path, `realpath` of the written file (saving onto a symlink yields
-/// its target), and its baseline.
-pub fn save_granted(grants: &Grants, path: &Path, contents: &str, expected: Option<&str>) -> Result<Written, String> {
+/// its target), and its baseline. Then, only once the text is written, its sidecar (#13) holds
+/// `sidecar` (None: left alone); a sidecar failure is reported in `Saved`, never undoes the text.
+pub fn save_granted(
+    grants: &Grants,
+    path: &Path,
+    contents: &str,
+    expected: Option<&str>,
+    sidecar: Option<&[serde_json::Value]>,
+) -> Result<Written, String> {
     let checked = grants.check(path, Op::Write)?;
     Ok(match write_checked(&checked, contents, expected)? {
         Ok((id, baseline)) => {
+            let sidecar_error = sidecar.and_then(|entries| {
+                // The sidecar is no more readable than the document just written.
+                let mode = fs::symlink_metadata(&checked.path).map_or(0o600, |m| m.mode());
+                sidecar_of(&checked).and_then(|p| sidecar::write(&p, entries, contents.as_bytes(), mode)).err()
+            });
             let path = grants.grant_written(&checked.path, id).to_string_lossy().into_owned();
-            Written::Saved { path, baseline }
+            Written::Saved { path, baseline, sidecar_error }
         }
         Err(c) => c.into(),
     })
@@ -190,7 +222,7 @@ pub fn read_granted(grants: &Grants, path: &Path) -> Result<String, String> {
 /// Test shorthand: unchecked [`save_granted`], returning the document's new path.
 #[cfg(test)]
 pub fn write_granted(grants: &Grants, path: &Path, contents: &str) -> Result<std::path::PathBuf, String> {
-    match save_granted(grants, path, contents, None)? {
+    match save_granted(grants, path, contents, None, None)? {
         Written::Saved { path, .. } => Ok(path.into()),
         other => panic!("unchecked save reported {other:?}"),
     }
@@ -205,15 +237,17 @@ pub async fn read_file<R: Runtime>(app: AppHandle<R>, path: String) -> Result<Lo
 
 /// `baseline`: what the frontend last read or wrote at `path`, when saving to that same path;
 /// null (Save As elsewhere, Untitled, or Overwrite chosen at the prompt) writes unchecked.
+/// `sidecar`: the #13 entries the document's sidecar must hold after the save (null: untouched).
 #[tauri::command]
 pub async fn write_file<R: Runtime>(
     app: AppHandle<R>,
     path: String,
     contents: String,
     baseline: Option<String>,
+    sidecar: Option<Vec<serde_json::Value>>,
 ) -> Result<Written, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        save_granted(&app.state::<Grants>(), Path::new(&path), &contents, baseline.as_deref())
+        save_granted(&app.state::<Grants>(), Path::new(&path), &contents, baseline.as_deref(), sidecar.as_deref())
     })
     .await
     .map_err(|e| format!("Could not save file: {e}"))?
@@ -396,17 +430,21 @@ mod tests {
         crate::umask::init();
         let want = 0o666 & !mask; // 0277 → 0400: owner bits removed by the umask stay removed
 
-        // A new document: as the umask allows.
+        // A new document and its new sidecar: as the umask allows.
         let p = dir.path().join("new.md");
-        write_granted(&granting(&p), &p, "x").unwrap();
+        let g = granting(&p);
+        assert_eq!(sidecar_error(save_granted(&g, &p, "x", None, Some(&entries())).unwrap()), None);
         assert_eq!(mode(&p), want);
+        assert_eq!(mode(&dir.path().join(".new.md.shrike.json")), want);
 
-        // An existing document keeps its mode, even one looser than the umask allows.
+        // An existing document keeps its mode, even one looser than the umask allows; its new
+        // sidecar is never looser than the document nor than the umask (#13 rule kept).
         let old = dir.path().join("old.md");
         fs::write(&old, "a").unwrap();
         fs::set_permissions(&old, fs::Permissions::from_mode(0o664)).unwrap();
-        write_granted(&granting(&old), &old, "b").unwrap();
+        save_granted(&granting(&old), &old, "b", None, Some(&entries())).unwrap();
         assert_eq!(mode(&old), 0o664);
+        assert_eq!(mode(&dir.path().join(".old.md.shrike.json")), want & 0o664);
 
         // The umask itself is left as it was.
         // SAFETY: as above.
@@ -521,12 +559,12 @@ mod tests {
         let (_d, dir) = dir();
         let p = dir.join("a.md");
         let (g, b) = loaded(&p, "old");
-        let b2 = saved_baseline(save_granted(&g, &p, "new", Some(&b)).unwrap());
+        let b2 = saved_baseline(save_granted(&g, &p, "new", Some(&b), None).unwrap());
         assert_eq!(fs::read_to_string(&p).unwrap(), "new");
         assert_eq!(b2, baseline(&fs::metadata(&p).unwrap()), "refreshed from the renamed file");
         assert_ne!(b2, b);
         // Our own save doesn't trip the next one.
-        saved_baseline(save_granted(&g, &p, "newer", Some(&b2)).unwrap());
+        saved_baseline(save_granted(&g, &p, "newer", Some(&b2), None).unwrap());
         assert_eq!(fs::read_to_string(&p).unwrap(), "newer");
     }
 
@@ -539,7 +577,7 @@ mod tests {
         let f = OpenOptions::new().write(true).open(&p).unwrap();
         f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
         drop(f);
-        assert_eq!(save_granted(&g, &p, "new", Some(&b)).unwrap(), Written::Changed);
+        assert_eq!(save_granted(&g, &p, "new", Some(&b), None).unwrap(), Written::Changed);
         assert_eq!(fs::read_to_string(&p).unwrap(), "old");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "temp file removed");
     }
@@ -554,7 +592,7 @@ mod tests {
         (&f).write_all(b"+").unwrap();
         f.set_modified(mtime).unwrap(); // same inode, same mtime: only the size differs
         drop(f);
-        assert_eq!(save_granted(&g, &p, "new", Some(&b)).unwrap(), Written::Changed);
+        assert_eq!(save_granted(&g, &p, "new", Some(&b), None).unwrap(), Written::Changed);
         assert_eq!(fs::read_to_string(&p).unwrap(), "old+");
     }
 
@@ -568,7 +606,7 @@ mod tests {
         fs::write(&other, "OLD").unwrap();
         fs::File::options().write(true).open(&other).unwrap().set_modified(mtime).unwrap();
         fs::rename(&other, &p).unwrap(); // what git / an atomic-saving editor does
-        assert_eq!(save_granted(&g, &p, "new", Some(&b)).unwrap(), Written::Changed);
+        assert_eq!(save_granted(&g, &p, "new", Some(&b), None).unwrap(), Written::Changed);
         assert_eq!(fs::read_to_string(&p).unwrap(), "OLD");
     }
 
@@ -578,11 +616,11 @@ mod tests {
         let p = dir.join("a.md");
         let (g, b) = loaded(&p, "old");
         fs::remove_file(&p).unwrap();
-        assert_eq!(save_granted(&g, &p, "new", Some(&b)).unwrap(), Written::Deleted);
+        assert_eq!(save_granted(&g, &p, "new", Some(&b), None).unwrap(), Written::Deleted);
         assert!(!p.exists());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "temp file removed");
         // Overwrite = unchecked: recreates it.
-        saved_baseline(save_granted(&g, &p, "new", None).unwrap());
+        saved_baseline(save_granted(&g, &p, "new", None, None).unwrap());
         assert_eq!(fs::read_to_string(&p).unwrap(), "new");
     }
 
@@ -606,7 +644,7 @@ mod tests {
         let p = dir.join("a.md");
         let (g, _) = loaded(&p, "old");
         fs::write(&p, "external").unwrap();
-        let b = saved_baseline(save_granted(&g, &p, "new", None).unwrap());
+        let b = saved_baseline(save_granted(&g, &p, "new", None, None).unwrap());
         assert_eq!(fs::read_to_string(&p).unwrap(), "new");
         assert_eq!(b, baseline(&fs::metadata(&p).unwrap()));
     }
@@ -629,7 +667,7 @@ mod tests {
             (after.dev(), after.ino(), after.mtime(), after.size())
         );
         assert_ne!(before.mtime_nsec(), after.mtime_nsec());
-        assert_eq!(save_granted(&g, &p, "mine", Some(&b)).unwrap(), Written::Changed);
+        assert_eq!(save_granted(&g, &p, "mine", Some(&b), None).unwrap(), Written::Changed);
         assert_eq!(fs::read_to_string(&p).unwrap(), "NEW");
     }
 
@@ -645,7 +683,7 @@ mod tests {
         fs::rename(&other, &p).unwrap();
         // Reload is viable even though Overwrite would fail.
         assert_eq!(load_granted(&g, &p).unwrap().text, "external replacement");
-        let actual = save_granted(&g, &p, "mine", Some(&b));
+        let actual = save_granted(&g, &p, "mine", Some(&b), None);
         fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(actual.unwrap(), Written::Changed);
     }
@@ -659,7 +697,7 @@ mod tests {
         fs::set_permissions(&p, fs::Permissions::from_mode(0o444)).unwrap();
         let g = granting(&p);
         let b = load_granted(&g, &p).unwrap().baseline;
-        let err = save_granted(&g, &p, "mine", Some(&b)).unwrap_err();
+        let err = save_granted(&g, &p, "mine", Some(&b), None).unwrap_err();
         assert!(err.contains("read-only"), "{err}");
         assert_eq!(fs::read_to_string(&p).unwrap(), "old");
     }
@@ -669,14 +707,14 @@ mod tests {
         let (_d, dir) = dir();
         let p = dir.join("a.md");
         let (g, b) = loaded(&p, "old");
-        let b2 = saved_baseline(save_granted(&g, &p, "new", Some(&b)).unwrap());
+        let b2 = saved_baseline(save_granted(&g, &p, "new", Some(&b), None).unwrap());
         assert_eq!(b2, baseline(&fs::metadata(&p).unwrap()), "the rename keeps what the temp file had");
         // Same size, in place, a moment later (mtime forced apart: the clock may not have ticked).
         let f = OpenOptions::new().write(true).open(&p).unwrap();
         (&f).write_all(b"NEW").unwrap();
         f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
         drop(f);
-        assert_eq!(save_granted(&g, &p, "mine", Some(&b2)).unwrap(), Written::Changed);
+        assert_eq!(save_granted(&g, &p, "mine", Some(&b2), None).unwrap(), Written::Changed);
         assert_eq!(fs::read_to_string(&p).unwrap(), "NEW");
     }
 
@@ -686,7 +724,7 @@ mod tests {
         let p = dir.join("a.md");
         let (_g, b) = loaded(&p, "old");
         let racer = || fs::write(&p, "external").unwrap();
-        let res = write_at_with(&p, "mine", Some(&b), racer, |tmp, target| tmp.persist(target));
+        let res = write_at_with(&p, "mine", Some(&b), |e| e.unwrap_or(0o644), racer, |tmp, target| tmp.persist(target));
         assert_eq!(res.unwrap(), Err(Conflict::Changed));
         assert_eq!(fs::read_to_string(&p).unwrap(), "external");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "temp file removed");
@@ -706,9 +744,9 @@ mod tests {
             f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
             Ok(file)
         };
-        let (_, b2) = write_at_with(&p, "new", Some(&b), || {}, persist).unwrap().unwrap();
+        let (_, b2) = write_at_with(&p, "new", Some(&b), |e| e.unwrap_or(0o644), || {}, persist).unwrap().unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), "NEW");
-        assert_eq!(save_granted(&g, &p, "mine", Some(&b2)).unwrap(), Written::Changed);
+        assert_eq!(save_granted(&g, &p, "mine", Some(&b2), None).unwrap(), Written::Changed);
         assert_eq!(fs::read_to_string(&p).unwrap(), "NEW");
     }
 
@@ -795,5 +833,171 @@ mod tests {
         assert!(!new.exists());
         assert_eq!(write_granted(&grants, Path::new(&picked), "saved").unwrap(), new);
         assert_eq!(read_granted(&grants, &new).unwrap(), "saved");
+    }
+
+    // --- Sidecar (#13). ---
+
+    fn entries() -> Vec<serde_json::Value> {
+        vec![serde_json::json!({ "id": "e1", "kind": "test", "v": 1, "from": 0, "to": 3, "data": { "k": "v" } })]
+    }
+
+    fn sidecar_error(w: Written) -> Option<String> {
+        match w {
+            Written::Saved { sidecar_error, .. } => sidecar_error,
+            other => panic!("not saved: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn save_writes_text_then_sidecar_and_load_reads_both() {
+        let (_d, dir) = dir();
+        let p = dir.join("a.md");
+        let (g, b) = loaded(&p, "old");
+        assert_eq!(load_granted(&g, &p).unwrap().sidecar, SidecarRead::None);
+        assert_eq!(sidecar_error(save_granted(&g, &p, "new", Some(&b), Some(&entries())).unwrap()), None);
+        assert!(dir.join(".a.md.shrike.json").is_file());
+        let l = load_granted(&g, &p).unwrap();
+        assert_eq!((l.text.as_str(), l.sidecar), ("new", SidecarRead::Loaded { entries: serde_json::Value::Array(entries()) }));
+        // Empty state removes it; None leaves the sidecar alone.
+        save_granted(&g, &p, "new", None, None).unwrap();
+        assert!(dir.join(".a.md.shrike.json").is_file());
+        save_granted(&g, &p, "new", None, Some(&[])).unwrap();
+        assert!(!dir.join(".a.md.shrike.json").exists());
+    }
+
+    #[test]
+    fn conflict_writes_neither_text_nor_sidecar() {
+        let (_d, dir) = dir();
+        let p = dir.join("a.md");
+        let (g, b) = loaded(&p, "old");
+        fs::write(&p, "external, longer").unwrap();
+        assert_eq!(save_granted(&g, &p, "new", Some(&b), Some(&entries())).unwrap(), Written::Changed);
+        assert!(!dir.join(".a.md.shrike.json").exists());
+    }
+
+    #[test]
+    fn sidecar_failure_after_text_write_reports_saved_with_error_and_fresh_baseline() {
+        let (_d, dir) = dir();
+        let p = dir.join("a.md");
+        let (g, b) = loaded(&p, "old");
+        fs::write(dir.join(".a.md.shrike.json"), r#"{"format":"shrike-sidecar","version":9}"#).unwrap();
+        let w = save_granted(&g, &p, "new", Some(&b), Some(&entries())).unwrap();
+        let Written::Saved { baseline: b2, sidecar_error: Some(err), .. } = w else { panic!("{w:?}") };
+        assert!(err.contains("newer Shrike"), "{err}");
+        assert_eq!(fs::read_to_string(&p).unwrap(), "new", "text written first");
+        assert_eq!(b2, baseline(&fs::metadata(&p).unwrap()), "baseline is the written text's");
+        assert_eq!(fs::read_to_string(dir.join(".a.md.shrike.json")).unwrap(), r#"{"format":"shrike-sidecar","version":9}"#);
+        // Next save against that baseline isn't a false conflict.
+        assert!(sidecar_error(save_granted(&g, &p, "newer", Some(&b2), Some(&[])).unwrap()).is_none());
+    }
+
+    #[test]
+    fn sidecar_sits_beside_the_canonical_target_of_a_symlinked_document() {
+        let (_d, dir) = dir();
+        let real = dir.join("real.md");
+        let link = dir.join("link.md");
+        fs::write(&real, "old").unwrap();
+        symlink(&real, &link).unwrap();
+        let g = granting(&link);
+        save_granted(&g, &link, "new", None, Some(&entries())).unwrap();
+        assert!(dir.join(".real.md.shrike.json").is_file());
+        assert!(!dir.join(".link.md.shrike.json").exists());
+        assert!(matches!(load_granted(&g, &link).unwrap().sidecar, SidecarRead::Loaded { .. }));
+    }
+
+    #[test]
+    fn sidecar_is_never_granted_on_its_own() {
+        let (_d, dir) = dir();
+        let p = dir.join("a.md");
+        let (g, _) = loaded(&p, "old");
+        save_granted(&g, &p, "old", None, Some(&entries())).unwrap();
+        let sc = dir.join(".a.md.shrike.json");
+        assert!(load_granted(&g, &sc).unwrap_err().contains("no access"));
+        assert!(save_granted(&g, &sc, "x", None, None).unwrap_err().contains("no access"));
+        // And an ungranted document's sidecar can't be reached through it.
+        let other = dir.join("b.md");
+        fs::write(&other, "b").unwrap();
+        assert!(save_granted(&g, &other, "b", None, Some(&entries())).is_err());
+        assert!(!dir.join(".b.md.shrike.json").exists());
+    }
+
+    #[test]
+    fn corrupt_sidecar_never_fails_the_read() {
+        let (_d, dir) = dir();
+        let p = dir.join("a.md");
+        let (g, _) = loaded(&p, "text");
+        fs::write(dir.join(".a.md.shrike.json"), "{ nope").unwrap();
+        let l = load_granted(&g, &p).unwrap();
+        assert_eq!(l.text, "text");
+        assert!(matches!(l.sidecar, SidecarRead::Unreadable { .. }));
+    }
+
+    #[test]
+    fn commands_carry_the_sidecar() {
+        let (_d, dir) = dir();
+        let p = dir.join("a.md");
+        fs::write(&p, "old").unwrap();
+        let body = serde_json::json!({ "path": p, "contents": "new", "sidecar": entries() });
+        let ok = invoke(granting(&p), "write_file", body).unwrap();
+        assert_eq!(ok["status"], "saved");
+        assert!(ok.get("sidecarError").is_none());
+        let read = invoke(granting(&p), "read_file", serde_json::json!({ "path": p })).unwrap();
+        assert_eq!(read["sidecar"], serde_json::json!({ "status": "loaded", "entries": entries() }));
+        fs::write(dir.join(".a.md.shrike.json"), "{ nope").unwrap();
+        let body = serde_json::json!({ "path": p, "contents": "x", "sidecar": entries() });
+        let res = invoke(granting(&p), "write_file", body).unwrap();
+        assert!(res["sidecarError"].as_str().unwrap().contains("not replaced"), "{res}");
+    }
+
+    /// L1: a new sidecar gets the document's permission bits (rw only), not a fixed 0644.
+    #[test]
+    fn new_sidecar_takes_the_document_mode() {
+        let (_d, dir) = dir();
+        for (doc_mode, want) in [(0o600, 0o600), (0o644, 0o644), (0o640, 0o640), (0o755, 0o644)] {
+            let p = dir.join(format!("m{doc_mode:o}.md"));
+            fs::write(&p, "t").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(doc_mode)).unwrap();
+            let g = granting(&p);
+            save_granted(&g, &p, "t", None, Some(&entries())).unwrap();
+            let sc = dir.join(format!(".m{doc_mode:o}.md.shrike.json"));
+            assert_eq!(mode(&sc), want & crate::umask::new_file_mode(), "doc {doc_mode:o}");
+        }
+        // Round 2 (L4): replacing never leaves the sidecar looser than the document.
+        let p = dir.join("m644.md");
+        let sc = dir.join(".m644.md.shrike.json");
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        save_granted(&granting(&p), &p, "t", None, Some(&entries())).unwrap();
+        assert_eq!(mode(&sc), 0o600, "doc made private: sidecar follows");
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        save_granted(&granting(&p), &p, "t", None, Some(&entries())).unwrap();
+        assert_eq!(mode(&sc), 0o600, "doc made public again: a private sidecar is never loosened");
+        fs::set_permissions(&sc, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o604)).unwrap();
+        save_granted(&granting(&p), &p, "t", None, Some(&entries())).unwrap();
+        assert_eq!(mode(&sc), 0o600, "intersection of both");
+        // The same through a real rewrite (changed entries), not only the no-op narrowing path.
+        let changed = |d: &str| vec![serde_json::json!({ "id": "e1", "kind": "test", "v": 1, "from": 0, "to": 1, "data": d })];
+        fs::set_permissions(&sc, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o640)).unwrap();
+        save_granted(&granting(&p), &p, "t", None, Some(&changed("one"))).unwrap();
+        assert_eq!(mode(&sc), 0o640, "rewritten: doc mode applies");
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o666)).unwrap();
+        save_granted(&granting(&p), &p, "t", None, Some(&changed("two"))).unwrap();
+        assert_eq!(mode(&sc), 0o640, "rewritten: never loosened");
+    }
+
+    /// Round 3 (L1): a no-op save over a read-only loaded sidecar is a clean save (no error).
+    #[test]
+    fn no_op_save_over_a_read_only_loaded_sidecar_reports_no_sidecar_error() {
+        let (_d, dir) = dir();
+        let p = dir.join("a.md");
+        let (g, b) = loaded(&p, "t");
+        save_granted(&g, &p, "t", Some(&b), Some(&entries())).unwrap();
+        let sc = dir.join(".a.md.shrike.json");
+        fs::set_permissions(&sc, fs::Permissions::from_mode(0o444)).unwrap();
+        let before = fs::read(&sc).unwrap();
+        assert_eq!(sidecar_error(save_granted(&g, &p, "t", None, Some(&entries())).unwrap()), None);
+        assert_eq!(fs::read(&sc).unwrap(), before);
+        assert!(sidecar_error(save_granted(&g, &p, "t", None, Some(&[])).unwrap()).unwrap().contains("read-only"));
     }
 }

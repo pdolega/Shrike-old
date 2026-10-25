@@ -7,7 +7,7 @@ import { imageCache, imageField, imagePreview, loadVisible, resetLoads, setImage
 const DOC = '/d/doc.md';
 const png = (key: string): ImageFile => ({ key, mime: 'image/png', bytes: new Uint8Array([0x89, 0x50]) });
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
-const stateOf = (doc: string) => createEditorState(doc, 'rendered', undefined, undefined, DOC);
+const stateOf = (doc: string) => createEditorState(doc, 'rendered', undefined, undefined, undefined, DOC);
 function viewOf(doc: string) {
   const view = {
     state: stateOf(doc), visibleRanges: [{ from: 0, to: doc.length }],

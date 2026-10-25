@@ -1,6 +1,7 @@
-import { StateEffect, StateField, type ChangeDesc, type EditorState, type Extension, type Range, type TransactionSpec } from "@codemirror/state";
+import { StateEffect, StateField, type ChangeDesc, type EditorState, type Extension, type Range } from "@codemirror/state";
 import { Decoration, EditorView, WidgetType, type DecorationSet } from "@codemirror/view";
 import { invertedEffects } from "@codemirror/commands";
+import type { ViewTarget } from "./bridge";
 
 /** Agent edits stay visible until saved (spec "Agent edits are visible until saved"): `"text"` =
  *  inserted/replaced text (highlight), `"del"` = a pure deletion (zero-width ⌫ marker). */
@@ -12,19 +13,26 @@ export type Mark = { id: number; ranges: MarkRange[] };
  *  undo) and every other id's marks are unaffected. */
 type Marks = { marks: Mark[]; retired: readonly Mark[] };
 
-/** Text ranges map inward (from assoc +1, to assoc −1) and are dropped once empty (a human
- *  deleted that agent text); a deletion point maps with assoc −1 and persists. */
+/** The mapping rule shared with #13 sidecar entries: a range maps inward (from assoc +1, to
+ *  assoc −1) and is null once empty (its text was deleted); a point maps with assoc −1 and
+ *  persists. */
+export function mapSpan(from: number, to: number, point: boolean, m: ChangeDesc): { from: number; to: number } | null {
+  if (point) {
+    const p = m.mapPos(from, -1);
+    return { from: p, to: p };
+  }
+  const f = m.mapPos(from, 1);
+  const t = m.mapPos(to, -1);
+  return t > f ? { from: f, to: t } : null;
+}
+
+/** Text ranges map by [`mapSpan`] (dropped once a human deleted that agent text); a deletion
+ *  point persists. */
 function mapRanges(ranges: readonly MarkRange[], m: ChangeDesc): MarkRange[] {
   const out: MarkRange[] = [];
   for (const r of ranges) {
-    if (r.kind === "del") {
-      const p = m.mapPos(r.from, -1);
-      out.push({ from: p, to: p, kind: "del" });
-    } else {
-      const from = m.mapPos(r.from, 1);
-      const to = m.mapPos(r.to, -1);
-      if (to > from) out.push({ from, to, kind: "text" });
-    }
+    const span = mapSpan(r.from, r.to, r.kind === "del", m);
+    if (span) out.push({ ...span, kind: r.kind });
   }
   return out;
 }
@@ -194,9 +202,7 @@ export function markedRanges(state: EditorState): MarkRange[] {
   return marksOf(state).flatMap((m) => m.ranges).sort(cmp);
 }
 
-type Target = { readonly state: EditorState; dispatch(spec: TransactionSpec): void };
-
-function jump(view: Target, pick: (ranges: MarkRange[], at: { from: number; to: number }) => MarkRange | undefined): boolean {
+function jump(view: ViewTarget, pick: (ranges: MarkRange[], at: { from: number; to: number }) => MarkRange | undefined): boolean {
   const ranges = markedRanges(view.state);
   if (ranges.length === 0) return false;
   const r = pick(ranges, view.state.selection.main);
@@ -206,11 +212,11 @@ function jump(view: Target, pick: (ranges: MarkRange[], at: { from: number; to: 
 }
 
 /** Edit → Next Agent Change: select the next mark after the selection (wraps). */
-export function nextAgentChange(view: Target): boolean {
+export function nextAgentChange(view: ViewTarget): boolean {
   return jump(view, (rs, at) => rs.find((r) => cmp(r, at) > 0) ?? rs[0]);
 }
 
 /** Edit → Previous Agent Change (wraps). */
-export function previousAgentChange(view: Target): boolean {
+export function previousAgentChange(view: ViewTarget): boolean {
   return jump(view, (rs, at) => [...rs].reverse().find((r) => cmp(r, at) < 0) ?? rs[rs.length - 1]);
 }

@@ -211,12 +211,12 @@ describe("save", () => {
     const { c, host, files, titles, type } = setup({ savePath: "/d/notes.md", realpath: { "/d/notes.md": "/d/real.md" } });
     type("x");
     expect(await c.saveAs()).toBe(true);
-    expect(host.writeFile).toHaveBeenCalledWith("/d/notes.md", "x", null);
+    expect(host.writeFile).toHaveBeenCalledWith("/d/notes.md", "x", null, []);
     expect(c.path).toBe("/d/real.md");
     expect(titles.at(-1)).toBe("real.md");
     type("y");
     expect(await c.save()).toBe(true);
-    expect(host.writeFile).toHaveBeenLastCalledWith("/d/real.md", "xy", "/d/real.md#1");
+    expect(host.writeFile).toHaveBeenLastCalledWith("/d/real.md", "xy", "/d/real.md#1", []);
     expect(files["/d/real.md"]).toBe("xy");
   });
   test("save-as cancelled → false, still dirty, nothing written", async () => {
@@ -405,7 +405,7 @@ describe("external changes (#10)", () => {
     external("/a.md", "theirs");
     expect(await c.save()).toBe(true);
     expect(files["/a.md"]).toBe("Ax");
-    expect(host.writeFile).toHaveBeenLastCalledWith("/a.md", "Ax", null);
+    expect(host.writeFile).toHaveBeenLastCalledWith("/a.md", "Ax", null, []);
     type("y");
     expect(await c.save()).toBe(true);
     expect(files["/a.md"]).toBe("Axy");
@@ -475,7 +475,7 @@ describe("external changes (#10)", () => {
     ctx.external("/a.md", "restored by another program");
     vi.mocked(ctx.host.askExternalChange).mockResolvedValueOnce("cancel");
     expect(await c.save()).toBe(false);
-    expect(ctx.host.writeFile).toHaveBeenLastCalledWith("/a.md", "Ax", "/a.md#0");
+    expect(ctx.host.writeFile).toHaveBeenLastCalledWith("/a.md", "Ax", "/a.md#0", []);
     expect(ctx.host.askExternalChange).toHaveBeenCalledTimes(2);
     expect(ctx.files["/a.md"]).toBe("restored by another program");
     expect(ctx.text()).toBe("Ax");
@@ -568,7 +568,7 @@ describe("external changes (#10)", () => {
     external("/a.md", "theirs");
     files["/b.md"] = "old b";
     expect(await c.saveAs()).toBe(true);
-    expect(host.writeFile).toHaveBeenLastCalledWith("/b.md", "Ax", null);
+    expect(host.writeFile).toHaveBeenLastCalledWith("/b.md", "Ax", null, []);
     expect(files["/b.md"]).toBe("Ax");
     expect(files["/a.md"]).toBe("theirs");
     type("y");
@@ -588,7 +588,7 @@ describe("external changes (#10)", () => {
     const { c, host, files, type } = setup({ files: { "/tmp/new.md": "already there" } });
     type("x");
     expect(await c.save()).toBe(true);
-    expect(host.writeFile).toHaveBeenCalledWith("/tmp/new.md", "x", null);
+    expect(host.writeFile).toHaveBeenCalledWith("/tmp/new.md", "x", null, []);
     expect(files["/tmp/new.md"]).toBe("x");
   });
 
@@ -597,7 +597,7 @@ describe("external changes (#10)", () => {
     await c.newDocument();
     type("x");
     expect(await c.save()).toBe(true);
-    expect(host.writeFile).toHaveBeenLastCalledWith("/tmp/new.md", "x", null);
+    expect(host.writeFile).toHaveBeenLastCalledWith("/tmp/new.md", "x", null, []);
   });
 });
 

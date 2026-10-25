@@ -24,6 +24,10 @@
 //! Recovery storage (#11): a narrow rule beside the file map, [`recovery_file`] — only
 //! `<recovery dir>/<document id>.json`, the id a file-name-safe token. `recovery.rs` touches no
 //! other path (plus its own temp files in that dir) and keeps the ordering and persistence.
+//!
+//! Sidecars (#13): never granted on their own. [`sidecar_of`] derives the one sidecar path from a
+//! document path that passed [`Grants::check`] — its canonical form, so the same op and the same
+//! symlink rules apply; a request naming the sidecar path itself is an ordinary ungranted path.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -284,6 +288,21 @@ pub fn recovery_file(dir: &Path, id: &str) -> Result<PathBuf, String> {
     Ok(dir.join(format!("{id}.json")))
 }
 
+/// The sidecar path of the document at `doc` (#13): `.<filename>.shrike.json` beside it (any file
+/// name, UTF-8 or not). None only for a path with no file name. Callers pass a canonical path.
+pub fn sidecar_file(doc: &Path) -> Option<PathBuf> {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(doc.file_name()?);
+    name.push(".shrike.json");
+    Some(doc.with_file_name(name))
+}
+
+/// The sidecar of a checked document (#13): [`sidecar_file`] of its canonical path, allowed for
+/// the op the document was checked for. The only way `read_file`/`write_file` reach a sidecar.
+pub fn sidecar_of(doc: &Checked) -> Result<PathBuf, String> {
+    sidecar_file(&doc.path).ok_or_else(|| format!("{} has no sidecar path.", doc.path.display()))
+}
+
 /// The folder `path` lives in ("." for a bare file name).
 pub fn parent_dir(path: &Path) -> &Path {
     path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))
@@ -300,6 +319,15 @@ pub(crate) mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = fs::canonicalize(d.path()).unwrap();
         (d, p)
+    }
+
+    #[test]
+    fn sidecar_file_is_hidden_beside_the_file() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        assert_eq!(sidecar_file(Path::new("/a/b/notes.md")).unwrap(), Path::new("/a/b/.notes.md.shrike.json"));
+        assert_eq!(sidecar_file(Path::new("/")), None);
+        let odd = PathBuf::from(std::ffi::OsString::from_vec(b"/a/n\xff.md".to_vec()));
+        assert_eq!(sidecar_file(&odd).unwrap().as_os_str().as_bytes(), b"/a/.n\xff.md.shrike.json");
     }
 
     #[test]

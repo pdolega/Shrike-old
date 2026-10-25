@@ -6,6 +6,7 @@ import { getIdentity } from "./bridge";
 import { DocumentController, type Host } from "./controller";
 import { createEditorState } from "./editor";
 import { hasAgentMarks, markedRanges } from "./agentMarks";
+import { getEntries } from "./sidecar";
 import { handleRequest, installMcp, GET_RESULT_MAX_BYTES, type Deps, type McpReply, type McpRequest, type Op } from "./mcp";
 
 const FAR = Number.MAX_SAFE_INTEGER;
@@ -507,6 +508,30 @@ describe("open_file", () => {
     const c = setup();
     expect((await c.err("open_file", { path: "/d/b.md", text: "B", baseline: "b" }, 100, () => 101)).code).toBe("busy");
     expect(c.controller.path).toBeNull();
+  });
+});
+
+describe("open_file sidecar (#13)", () => {
+  test("the sidecar Rust read beside the file is installed with the text; a non-loaded one gives none", async () => {
+    const t = setup();
+    const entries = [{ id: "e", kind: "test-kind", v: 1, from: 0, to: 2, data: { k: 1 } }];
+    await t.ok("open_file", { path: "/d/a.md", text: "AB", baseline: "b", sidecar: { status: "loaded", entries } });
+    expect(getEntries(t.view.state)).toEqual(entries);
+    expect(t.controller.isDirty()).toBe(false);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    await t.ok("open_file", { path: "/d/b.md", text: "AB", baseline: "b", sidecar: { status: "newer", version: 3 } });
+    expect(getEntries(t.view.state)).toEqual([]);
+    warn.mockRestore();
+  });
+
+  test("R4-03: ranges are validated against the BOM-free LF text, not the raw file", async () => {
+    const t = setup();
+    const good = { id: "good", kind: "test-kind", v: 1, from: 0, to: 3, data: "kept" };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    await t.ok("open_file", { path: "/d/a.md", text: "\uFEFFA\r\nB", baseline: "b", sidecar: { status: "loaded", entries: [good, { ...good, id: "past-end", to: 4 }] } });
+    warn.mockRestore();
+    expect(t.text()).toBe("A\nB");
+    expect(getEntries(t.view.state)).toEqual([good]);
   });
 });
 

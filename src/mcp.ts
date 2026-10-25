@@ -3,6 +3,7 @@ import { applyChanges, getIdentity, type Change } from "./bridge";
 import { addAgentMarks, nextMarkId, type MarkRange } from "./agentMarks";
 import { insertedRanges, prefixBytes, prefixUnits, readWindow, resolveEdits, stringBytes, wellFormed, type AgentEdit } from "./agentEdits";
 import type { AgentOpen } from "./controller";
+import type { SidecarRead } from "./sidecar";
 
 // Limits shared with src-tauri/src/mcp/types.rs.
 export const GET_DEFAULT = 16_000;
@@ -30,7 +31,7 @@ export interface Deps {
     isBusy(): boolean;
     isClosing(): boolean;
     isDirty(): boolean;
-    openForAgent(path: string, text: string, baseline: string, deadlineMs: number, now?: () => number): AgentOpen;
+    openForAgent(path: string, text: string, baseline: string, deadlineMs: number, now?: () => number, sidecar?: SidecarRead): AgentOpen;
   };
   /** Resolves when IME composition ends, or after `ms`. */
   compositionEnd(ms: number): Promise<void>;
@@ -148,10 +149,10 @@ function markRanges(changes: readonly Change[], ranges: readonly { from: number;
   return out;
 }
 
-type OpenArgs = { path: string; text: string; baseline: string };
+type OpenArgs = { path: string; text: string; baseline: string; sidecar?: SidecarRead };
 
 function openFile(deps: Deps, args: OpenArgs, deadlineMs: number, now: () => number): unknown {
-  const outcome = deps.controller.openForAgent(args.path, args.text, args.baseline, deadlineMs, now);
+  const outcome = deps.controller.openForAgent(args.path, args.text, args.baseline, deadlineMs, now, args.sidecar);
   switch (outcome) {
     case "closing":
       return fail("closing", "Shrike is quitting");

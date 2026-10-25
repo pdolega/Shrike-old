@@ -14,7 +14,7 @@ export type FileHost = Pick<Host, "readFile" | "writeFile" | "pickOpenPath" | "p
 export function fileHost(invoke: Invoke): FileHost {
   return {
     readFile: (path) => invoke<Loaded>("read_file", { path }),
-    writeFile: (path, contents, baseline) => invoke<Written>("write_file", { path, contents, baseline }),
+    writeFile: (path, contents, baseline, sidecar) => invoke<Written>("write_file", { path, contents, baseline, sidecar }),
     // Shown by Rust, which records the file grant; read_file/write_file reject ungranted paths.
     pickOpenPath: () => invoke<string | null>("pick_open_path"),
     pickSavePath: (suggested) => invoke<string | null>("pick_save_path", { suggested }),

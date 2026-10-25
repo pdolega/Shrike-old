@@ -102,13 +102,13 @@ beforeAll(async () => {
 test("production Host forwards write_file's canonical path and baseline", async () => {
   const saved = { status: "saved", path: "/d/real.md", baseline: "b2" };
   probe.invoke.mockResolvedValueOnce(saved);
-  await expect(probe.host!.writeFile("/d/notes.md", "new", "b1")).resolves.toEqual(saved);
-  expect(probe.invoke).toHaveBeenLastCalledWith("write_file", { path: "/d/notes.md", contents: "new", baseline: "b1" });
+  await expect(probe.host!.writeFile("/d/notes.md", "new", "b1", [])).resolves.toEqual(saved);
+  expect(probe.invoke).toHaveBeenLastCalledWith("write_file", { path: "/d/notes.md", contents: "new", baseline: "b1", sidecar: [] });
 });
 
 test("production Host propagates write_file failure", async () => {
   probe.invoke.mockRejectedValueOnce("Could not save /d/notes.md: disk full");
-  await expect(probe.host!.writeFile("/d/notes.md", "new", null)).rejects.toBe("Could not save /d/notes.md: disk full");
+  await expect(probe.host!.writeFile("/d/notes.md", "new", null, [])).rejects.toBe("Could not save /d/notes.md: disk full");
 });
 
 test("external-change prompt goes to ask_external_change; anything but overwrite/reload is cancel", async () => {

@@ -131,7 +131,7 @@ describe("a section over the threshold is not inline-parsed, in both views", () 
   });
 
   test("the rendered view draws no inline styling and the image list skips the huge paragraph", () => {
-    let s = createEditorState(doc, "rendered", undefined, undefined, "/d/doc.md");
+    let s = createEditorState(doc, "rendered", undefined, undefined, undefined, "/d/doc.md");
     full(s);
     s = s.update({ selection: { anchor: 0 } }).state; // the full tree arrives with a transaction
     const marks: string[] = [];
