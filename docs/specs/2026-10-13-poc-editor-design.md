@@ -75,6 +75,8 @@ src/ (TypeScript)
   selection or parse-tree change.
 - No layout reads during decoration building; reuse decoration instances.
 - Release build with LTO; window shown only when the editor is ready (no white flash).
+- An inline section over 32 KiB is not inline-parsed (plain text in both views): the inline
+  parse is superlinear per paragraph (#19, docs/specs/2026-10-20-huge-paragraphs-design.md).
 
 ## Verification
 

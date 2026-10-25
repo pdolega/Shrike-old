@@ -7,6 +7,7 @@ import { tags as t } from "@lezer/highlight";
 import { livePreview } from "./livePreview";
 import { documentPath, imagePreview } from "./images";
 import { documentIdentity, getGeneration, type Persisted } from "./bridge";
+import { hugeParagraph } from "./hugeParagraph";
 
 export type ViewMode = "rendered" | "source";
 
@@ -60,7 +61,7 @@ export function createEditorState(
       documentPath(path), // #18: outside the mode compartment, so ⌘/ keeps it
       keymap.of(editorKeymap),
       EditorView.lineWrapping,
-      markdown({ base: markdownLanguage }),
+      markdown({ base: markdownLanguage, extensions: hugeParagraph() }), // #19: outside the compartment, so both views
       modeCompartment.of(modeExtension(mode)),
       editableCompartment.of(editableExtension(true)),
       onDocChanged ? EditorView.updateListener.of((u) => { if (persistedChange(u)) onDocChanged(); }) : [],
