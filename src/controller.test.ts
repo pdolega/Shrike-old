@@ -1,7 +1,7 @@
 import { describe, expect, test, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import type { EditorState } from "@codemirror/state";
+import type { EditorState, TransactionSpec } from "@codemirror/state";
 import { undo } from "@codemirror/commands";
 import { getIdentity } from "./bridge";
 import { DocumentController, displayName, type ExternalChoice, type Host, type Recovery, type SaveChoice } from "./controller";
@@ -60,12 +60,14 @@ function setup(opts: Opts = {}) {
     askExternalChange: vi.fn(async () => opts.external ?? "cancel"),
     showError: vi.fn(async (_t: string, m: string) => void errors.push(m)),
     setTitle: (t: string) => void titles.push(t),
+    takeRecovery: vi.fn(async () => null),
   };
   let state!: EditorState;
   let editable = true;
   const editor = {
     getState: () => state,
     setState: (s: EditorState) => void (state = s),
+    dispatch: (spec: TransactionSpec) => void (state = state.update(spec).state),
     setEditable: (on: boolean) => void (editable = on),
   };
   const c = new DocumentController(host, editor, () => {}, opts.recovery);
@@ -453,9 +455,10 @@ describe("external changes (#10)", () => {
   });
 
   test("Reload of a deleted file: buffer, dirty state, path and identity kept; error shown", async () => {
-    const recovery = { discarded: vi.fn() };
+    const recovery = { discard: vi.fn(async () => {}), flush: async () => {}, adopt: async () => {} };
     const ctx = await opened({ external: "reload", recovery });
     const { c } = ctx;
+    recovery.discard.mockClear(); // Open released the previous document
     const before = ctx.getState();
     delete ctx.files["/a.md"];
     expect(await c.save()).toBe(false);
@@ -464,7 +467,7 @@ describe("external changes (#10)", () => {
     expect(c.isDirty()).toBe(true);
     expect(c.path).toBe("/a.md");
     expect(ctx.errors.at(-1)).toContain("Could not read /a.md");
-    expect(recovery.discarded).not.toHaveBeenCalled();
+    expect(recovery.discard).not.toHaveBeenCalled();
     // Recreated elsewhere: the next save still checks against the original baseline, prompts again,
     // and Cancel leaves both versions intact.
     ctx.external("/a.md", "restored by another program");
@@ -511,22 +514,23 @@ describe("external changes (#10)", () => {
   });
 
   test("Reload reports a discard to recovery (#11) with the high-water; the new revision is past it", async () => {
-    const recovery = { discarded: vi.fn() };
+    const recovery = { discard: vi.fn(async () => {}), flush: async () => {}, adopt: async () => {} };
     const ctx = await opened({ external: "reload", recovery });
     const { c } = ctx;
+    recovery.discard.mockClear(); // Open released the previous document
     ctx.type("y");
     const { id, revision } = getIdentity(ctx.getState());
-    expect(c.revisionHighWater()).toBe(revision);
+    expect(c.persisted().revision).toBe(revision);
     ctx.external("/a.md", "theirs");
     await c.save();
-    expect(recovery.discarded).toHaveBeenCalledExactlyOnceWith(id, revision);
+    expect(recovery.discard).toHaveBeenCalledExactlyOnceWith(id, revision);
     expect(getIdentity(ctx.getState())).toEqual({ id, revision: revision + 1 });
-    expect(c.revisionHighWater()).toBe(revision + 1);
+    expect(c.persisted().revision).toBe(revision + 1);
     // A second Reload continues past the first.
     ctx.type("z");
     ctx.external("/a.md", "again");
     await c.save();
-    expect(recovery.discarded).toHaveBeenLastCalledWith(id, revision + 2);
+    expect(recovery.discard).toHaveBeenLastCalledWith(id, revision + 2);
     expect(getIdentity(ctx.getState()).revision).toBe(revision + 3);
   });
 
@@ -535,7 +539,9 @@ describe("external changes (#10)", () => {
     const highWater = new Map<string, number>();
     const snapshots = new Map<string, { revision: number; text: string }>();
     const store = {
-      discarded: (id: string, hw: number) => void (highWater.set(id, hw), snapshots.delete(id)),
+      discard: async (id: string, hw: number) => void (highWater.set(id, hw), snapshots.delete(id)),
+      flush: async () => {},
+      adopt: async () => {},
       write(id: string, revision: number, text: string): boolean {
         if (revision <= (highWater.get(id) ?? -1)) return false;
         snapshots.set(id, { revision, text });

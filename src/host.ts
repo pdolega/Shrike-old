@@ -1,3 +1,4 @@
+import type { Committed, SnapshotStore } from "./autosave";
 import type { Host, Loaded, Written } from "./controller";
 
 /** Tauri's `invoke`, as far as the file host uses it (injected so tests can fake the backend). */
@@ -16,5 +17,14 @@ export function fileHost(invoke: Invoke): FileHost {
     // Shown by Rust, which records the file grant; read_file/write_file reject ungranted paths.
     pickOpenPath: () => invoke<string | null>("pick_open_path"),
     pickSavePath: (suggested) => invoke<string | null>("pick_save_path", { suggested }),
+  };
+}
+
+/** The crash-recovery store (recovery.rs); every ordering decision is made there. */
+export function recoveryStore(invoke: Invoke): SnapshotStore {
+  return {
+    commit: (snapshot) => invoke<Committed>("recovery_commit", { snapshot }),
+    discard: (id, highWater) => invoke<void>("recovery_discard", { id, highWater }),
+    adopt: (id, generation) => invoke<void>("recovery_adopt", { id, generation }),
   };
 }

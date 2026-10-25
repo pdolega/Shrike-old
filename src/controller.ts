@@ -1,6 +1,6 @@
-import type { EditorState, Text } from "@codemirror/state";
+import type { EditorState, Text, TransactionSpec } from "@codemirror/state";
 import { createEditorState, getMode } from "./editor";
-import { getIdentity, type DocIdentity } from "./bridge";
+import { getPersisted, metadataChanged, type Persisted } from "./bridge";
 import { DEFAULT_FORMAT, decode, encode, type FileFormat } from "./doc";
 
 export type SaveChoice = "save" | "discard" | "cancel";
@@ -17,11 +17,26 @@ export interface Loaded {
  *  file no longer matched the baseline the save was given, and nothing was written. */
 export type Written = { status: "saved"; path: string; baseline: string } | { status: ExternalChange };
 
-/** #11 plugs in here. `discarded`: the buffer under `id` was dropped for the file's contents
- *  (Reload); every revision up to `highWater` is gone, so its snapshot can be deleted and the
- *  mark recorded. */
+/** A crash-recovery snapshot (#11, recovery.rs): the editor's `\n` text, how to encode it, where it
+ *  goes, the #10 baseline from the last load or successful save, and the identity to resume. */
+export interface Snapshot extends Persisted {
+  text: string;
+  format: FileFormat;
+  path: string | null;
+  baseline: string | null;
+  /** #13 sidecar payload; null until then. */
+  extra: unknown;
+}
+
+/** The recovery store (#11). `discard`: everything of `id` up to generation `highWater` was saved
+ *  or dropped (save, Reload, Don't Save, quit): record the high-water and delete its snapshot
+ *  unless a newer one is on disk. */
 export interface Recovery {
-  discarded(id: string, highWater: number): void;
+  discard(id: string, highWater: number): Promise<void>;
+  /** Snapshot (or, if clean, drop) the current state now, after any snapshot in progress. */
+  flush(): Promise<void>;
+  /** The recovered snapshot `id` is now the open document (its guard passed, it loaded). */
+  adopt(id: string, generation: number): Promise<void>;
 }
 
 export interface Host {
@@ -37,11 +52,16 @@ export interface Host {
   askExternalChange(name: string, change: ExternalChange): Promise<ExternalChoice>;
   showError(title: string, message: string): Promise<void>;
   setTitle(title: string): void;
+  /** Launch: if a run didn't exit cleanly, offer its snapshot; resolves to it if the user chose
+   *  Recover, else null. */
+  takeRecovery(): Promise<Snapshot | null>;
 }
 
 export interface EditorHandle {
   getState(): EditorState;
   setState(s: EditorState): void;
+  /** Like a view dispatch: update listeners (onDocChanged) run. */
+  dispatch(spec: TransactionSpec): void;
   setEditable(on: boolean): void;
 }
 
@@ -52,7 +72,8 @@ export function displayName(path: string | null): string {
 export class DocumentController {
   path: string | null = null;
   private format: FileFormat = DEFAULT_FORMAT;
-  private saved: Text;
+  /** null: a recovered document, dirty until it is saved or discarded (#11). */
+  private saved: Text | null;
   /** What the file at `path` was when we last read or wrote it; null for a new document. */
   private baseline: string | null = null;
   private lastTitle = "";
@@ -87,6 +108,7 @@ export class DocumentController {
 
   isDirty(): boolean {
     const doc = this.editor.getState().doc;
+    if (this.saved === null) return true;
     if (doc === this.saved) return false;
     return doc.length !== this.saved.length || !doc.eq(this.saved);
   }
@@ -104,7 +126,8 @@ export class DocumentController {
   }
 
   newDocument = () => this.exclusive(async () => {
-    if (await this.doConfirmDiscard()) this.load("", DEFAULT_FORMAT, null, null);
+    if (!(await this.doConfirmDiscard())) return;
+    await this.load("", DEFAULT_FORMAT, null, null);
   }, undefined);
 
   open = () => this.exclusive(async () => {
@@ -130,33 +153,82 @@ export class DocumentController {
     if (!(await this.doConfirmDiscard())) return false;
     this.closing = true;
     this.editor.setEditable(false);
+    // Saved, clean or Don't Save: its snapshot goes, and the delete completes before exiting.
+    const { id, generation } = this.persisted();
+    await this.release(id, generation);
     try {
       await exit();
     } catch (e) {
       this.closing = false;
       this.editor.setEditable(true);
+      // Its snapshot was deleted at this generation: a new one makes the next tick re-commit.
+      this.editor.dispatch({ effects: metadataChanged.of(null) });
       throw e;
     }
     return true;
   }, true);
 
-  /** Highest revision issued under the current document id (#11 reads it for snapshots): the
-   *  current one, since revisions only grow and Reload continues past it. */
-  revisionHighWater(): number {
-    return getIdentity(this.editor.getState()).revision;
+  /** Launch (#11): offer a crash snapshot. Recover restores it through the load path with its
+   *  id, revision, generation, format, path and baseline, dirty against the file on disk (it stays
+   *  until saved or discarded). Resolves true if restored. */
+  recover = () => this.exclusive(async () => {
+    const s = await this.host.takeRecovery();
+    if (!s || !(await this.doConfirmDiscard())) return false;
+    // #13: install `s.extra` here instead of reading the sidecar from disk.
+    await this.load(s.text, s.format, s.path, s.baseline, { id: s.id, revision: s.revision, generation: s.generation }, true);
+    // Only now (not when Recover was clicked): a cancelled guard leaves the snapshot unclaimed.
+    try {
+      await this.recovery?.adopt(s.id, s.generation);
+    } catch (e) {
+      console.error("Shrike: could not record the recovered document", e);
+    }
+    return true;
+  }, false);
+
+  /** Id, revision and generation of the current state (the highest issued under its id). */
+  persisted(): Persisted {
+    return getPersisted(this.editor.getState());
   }
 
-  /** New, Open and Reload: a fresh state, so a clean doc and no undo history. Without `identity`
-   *  (New, Open) a fresh document id (bridge.ts): agents holding the old id get `wrong_document`.
-   *  Reload passes the kept id and a revision past the high-water: they get `stale_revision`. */
-  private load(text: string, format: FileFormat, path: string | null, baseline: string | null, identity?: DocIdentity): void {
+  /** What recovery stores for the current state (#11). Read off the keystroke path. */
+  snapshot(): Snapshot {
+    const state = this.editor.getState();
+    const { path, format, baseline } = this;
+    return { ...getPersisted(state), text: state.doc.toString(), format, path, baseline, extra: null };
+  }
+
+  /** Recovery's discard; a failure is logged, never blocks the action (a leftover snapshot is
+   *  only offered again). */
+  private async release(id: string, highWater: number): Promise<void> {
+    try {
+      await this.recovery?.discard(id, highWater);
+    } catch (e) {
+      console.error("Shrike: could not delete recovery snapshot", e);
+    }
+  }
+
+  /** New, Open, Reload and recovery: a fresh state, so no undo history; clean unless `recovered`.
+   *  Without `identity` (New, Open) a fresh document id (bridge.ts): agents holding the old id get
+   *  `wrong_document`. Reload passes the kept id and values past the high-water: they get
+   *  `stale_revision`. Then the replaced document's snapshot goes (#11), unless it is the one
+   *  being recovered. */
+  private async load(
+    text: string,
+    format: FileFormat,
+    path: string | null,
+    baseline: string | null,
+    identity?: Persisted,
+    recovered = false,
+  ): Promise<void> {
+    const old = this.persisted();
     const mode = getMode(this.editor.getState());
     this.editor.setState(createEditorState(text, mode, this.onDocChanged, identity));
-    this.saved = this.editor.getState().doc;
+    this.saved = recovered ? null : this.editor.getState().doc;
     this.format = format;
     this.path = path;
     this.baseline = baseline;
     this.refreshTitle();
+    if (!recovered || old.id !== identity?.id) await this.release(old.id, old.generation);
   }
 
   private async doConfirmDiscard(): Promise<boolean> {
@@ -179,7 +251,7 @@ export class DocumentController {
       }
       if (this.editor.getState().doc === approved) {
         const { text, format } = decode(loaded.text);
-        this.load(text, format, path, loaded.baseline);
+        await this.load(text, format, path, loaded.baseline);
         return;
       }
       // The user typed while the file was loading: ask again, then re-read
@@ -217,6 +289,18 @@ export class DocumentController {
         this.path = written.path;
         this.baseline = written.baseline;
         this.refreshTitle();
+        // Only now: a failed save keeps the snapshot. Edits typed during the write are at a higher
+        // generation, so their snapshot is kept.
+        const { id, generation } = getPersisted(state);
+        await this.release(id, generation);
+        // Typed during the write: their snapshot (kept) may carry the old path/baseline, or they
+        // were undone back to the saved text. Re-commit with the new ones (a newer generation), or
+        // discard if clean, before the save resolves: a crash right after must not recover into
+        // the old file.
+        if (this.persisted().generation > generation) {
+          this.editor.dispatch({ effects: metadataChanged.of(null) });
+          await this.recovery?.flush();
+        }
         return true;
       }
       const choice = await this.host.askExternalChange(displayName(path), written.status);
@@ -230,9 +314,9 @@ export class DocumentController {
     }
   }
 
-  /** Re-read `path` into the current document: same id, fresh revision past the high-water, clean,
-   *  no undo history (the Open path). Nothing changes unless the read succeeds. Counts as a discard
-   *  for recovery (#11). */
+  /** Re-read `path` into the current document: same id, revision and generation past the
+   *  high-water, clean, no undo history (the Open path). Nothing changes unless the read succeeds.
+   *  Counts as a discard for recovery (#11). */
   private async doReload(path: string): Promise<void> {
     const before = this.editor.getState().doc;
     let loaded: Loaded;
@@ -247,10 +331,8 @@ export class DocumentController {
       await this.host.showError("File not reloaded", "You edited the document while it was reloading, so your changes were kept.");
       return;
     }
-    const { id } = getIdentity(this.editor.getState());
-    const highWater = this.revisionHighWater();
+    const { id, revision, generation } = this.persisted();
     const { text, format } = decode(loaded.text);
-    this.load(text, format, path, loaded.baseline, { id, revision: highWater + 1 });
-    this.recovery?.discarded(id, highWater);
+    await this.load(text, format, path, loaded.baseline, { id, revision: revision + 1, generation: generation + 1 });
   }
 }

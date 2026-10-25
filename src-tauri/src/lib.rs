@@ -2,6 +2,7 @@ mod files;
 mod grants;
 mod menu;
 mod prompt;
+mod recovery;
 mod terminate;
 
 use std::sync::Mutex;
@@ -21,10 +22,13 @@ fn take_initial_file(state: tauri::State<InitialFile>) -> Option<String> {
     state.0.lock().unwrap().take()
 }
 
-/// The frontend approved quitting. A waiting Dock/logout/AppleScript terminate request gets its
-/// YES reply (AppKit then terminates); otherwise exit.
+/// The frontend approved quitting (after deleting the open document's snapshot). The store closes
+/// first (`Store::close`: the page's own snapshot goes, orphans are kept). A waiting
+/// Dock/logout/AppleScript terminate request gets its YES reply (AppKit then terminates);
+/// otherwise exit.
 #[tauri::command]
-fn quit_app(guard: tauri::State<TerminateGuard>, native: tauri::State<NativeHandle>) {
+fn quit_app(guard: tauri::State<TerminateGuard>, native: tauri::State<NativeHandle>, store: tauri::State<recovery::Store>) {
+    store.close();
     guard.approve(&*native.0);
 }
 
@@ -47,6 +51,21 @@ fn quit_guard_ready(guard: tauri::State<TerminateGuard>) {
 fn should_terminate<R: Runtime>(app: &tauri::AppHandle<R>) -> terminate::Decision {
     let has_window = !app.webview_windows().is_empty();
     app.state::<TerminateGuard>().should_terminate(has_window, &*app.state::<NativeHandle>().0)
+}
+
+/// The page-load hook (registered in [`run`]). A page starting to load — at launch, or wry's
+/// reload after a webview content-process crash: its quit listener and unsaved state are gone
+/// (#7), and its recovery snapshot is orphaned so the new page is offered it (#11).
+fn page_load<R: Runtime, M: Manager<R>>(m: &M, event: tauri::webview::PageLoadEvent) {
+    if event != tauri::webview::PageLoadEvent::Started {
+        return;
+    }
+    if let Some(native) = m.try_state::<NativeHandle>() {
+        m.state::<TerminateGuard>().page_unloaded(&*native.0);
+    }
+    if let Some(store) = m.try_state::<recovery::Store>() {
+        store.page_loaded();
+    }
 }
 
 /// Prints launch-to-editable time when SHRIKE_TIMING is set (one call at boot; never on keystrokes).
@@ -78,6 +97,10 @@ commands![
     files::pick_open_path,
     files::pick_save_path,
     prompt::ask_external_change,
+    recovery::recovery_adopt,
+    recovery::recovery_commit,
+    recovery::recovery_discard,
+    recovery::take_recovery,
     take_initial_file,
     quit_app,
     quit_cancelled,
@@ -108,13 +131,7 @@ pub fn run() {
     let app = manage_state(tauri::Builder::default(), initial, grants, started)
         .plugin(tauri_plugin_dialog::init())
         .menu(menu::build)
-        .on_page_load(|webview, payload| {
-            if payload.event() == tauri::webview::PageLoadEvent::Started {
-                if let Some(native) = webview.try_state::<NativeHandle>() {
-                    webview.state::<TerminateGuard>().page_unloaded(&*native.0);
-                }
-            }
-        })
+        .on_page_load(|webview, payload| page_load(webview, payload.event()))
         .on_menu_event(|app, event| {
             let _ = app.emit("menu", event.id().as_ref());
         })
@@ -123,6 +140,7 @@ pub fn run() {
         .expect("error while building Shrike");
 
     app.manage(NativeHandle(Box::new(terminate::AppNative::new(app.handle().clone()))));
+    app.manage(recovery::Store::new(recovery::store_dir_for(app.handle())));
     #[cfg(target_os = "macos")]
     {
         let handle = app.handle().clone();
@@ -164,6 +182,20 @@ pub(crate) mod ipc_test {
         cmd: &str,
         body: serde_json::Value,
     ) -> Result<serde_json::Value, serde_json::Value> {
+        let (app, got) = invoke_keeping(builder, cmd, body);
+        // The test app is never dropped: end its run as an exit would, releasing the recovery lock.
+        if let Some(store) = tauri::Manager::try_state::<crate::recovery::Store>(&app) {
+            store.release_lock();
+        }
+        got
+    }
+
+    /// [`invoke`], handing back the still-running app to inspect afterwards.
+    pub fn invoke_keeping(
+        builder: tauri::Builder<MockRuntime>,
+        cmd: &str,
+        body: serde_json::Value,
+    ) -> (tauri::App<MockRuntime>, Result<serde_json::Value, serde_json::Value>) {
         let app = builder.invoke_handler(crate::handlers()).build(mock_context(noop_assets())).unwrap();
         let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
         let req = InvokeRequest {
@@ -175,7 +207,8 @@ pub(crate) mod ipc_test {
             headers: Default::default(),
             invoke_key: INVOKE_KEY.to_string(),
         };
-        get_ipc_response(&webview, req).map(|b| b.deserialize::<serde_json::Value>().unwrap())
+        let got = get_ipc_response(&webview, req).map(|b| b.deserialize::<serde_json::Value>().unwrap());
+        (app, got)
     }
 }
 
@@ -183,6 +216,7 @@ pub(crate) mod ipc_test {
 mod tests {
     use super::*;
     use tauri::test::mock_builder;
+    use recovery::tests::snap;
     use terminate::tests::Fake;
 
     /// Command names the frontend invokes: every `invoke("name"` / `invoke<T>("name"` in src/*.ts.
@@ -233,7 +267,7 @@ mod tests {
     fn commands_are_routed_through_handlers() {
         let app = || manage_state(mock_builder(), None, Grants::default(), Instant::now());
         // Missing arguments fail in argument parsing, after routing and before any I/O or panel.
-        for cmd in ["read_file", "write_file", "pick_save_path", "ask_external_change"] {
+        for cmd in ["read_file", "write_file", "pick_save_path", "ask_external_change", "recovery_commit", "recovery_discard", "recovery_adopt"] {
             let err = ipc_test::invoke(app(), cmd, serde_json::json!({})).unwrap_err().to_string();
             assert!(err.contains("missing required key"), "{cmd}: {err}");
         }
@@ -256,6 +290,20 @@ mod tests {
         assert_eq!(app.state::<InitialFile>().0.lock().unwrap().as_deref(), Some("/a.md"));
     }
 
+    #[test]
+    fn recovery_store_lives_in_the_app_support_dir() {
+        // Only the path: building the Store would take the lock in the real Application Support.
+        let app = mock_builder().build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+        assert_eq!(recovery::store_dir_for(app.handle()), Some(app.path().app_data_dir().unwrap().join("recovery")));
+        // No dir: nothing is kept, nothing fails.
+        let store = || mock_builder().manage(Grants::default()).manage(recovery::Store::new(None));
+        let discard = ipc_test::invoke(store(), "recovery_discard", serde_json::json!({ "id": "x", "highWater": 0 }));
+        assert_eq!(discard.unwrap(), serde_json::Value::Null);
+        let snapshot = snap("x", 1, "");
+        let commit = ipc_test::invoke(store(), "recovery_commit", serde_json::json!({ "snapshot": snapshot }));
+        assert_eq!(commit.unwrap(), "unavailable");
+    }
+
     /// App with the quit state, a fake native side, and (if `pending`) terminate request 1 waiting.
     fn quit_app_state(pending: bool) -> (tauri::Builder<tauri::test::MockRuntime>, Fake, TerminateGuard) {
         let fake = Fake::default();
@@ -266,7 +314,8 @@ mod tests {
         }
         let builder = mock_builder()
             .manage(guard.clone())
-            .manage(NativeHandle(Box::new(fake.clone())));
+            .manage(NativeHandle(Box::new(fake.clone())))
+            .manage(recovery::Store::new(None));
         (builder, fake, guard)
     }
 
@@ -295,6 +344,51 @@ mod tests {
         assert_eq!(guard.should_terminate(true, &fake), terminate::Decision::Now);
         ipc_test::invoke(b, "quit_guard_ready", serde_json::json!({})).unwrap();
         assert_eq!(guard.should_terminate(true, &fake), terminate::Decision::Later);
+    }
+
+    #[test]
+    fn quit_app_deletes_this_runs_snapshots_before_exiting() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("recovery");
+        let fake = Fake::default();
+        let b = mock_builder().manage(TerminateGuard::default()).manage(NativeHandle(Box::new(fake.clone())));
+        let store = recovery::Store::new(Some(dir.clone()));
+        let mut s = snap("planted-1", 1, "x");
+        store.commit(s.clone()).unwrap();
+        s.id = "open-doc".into();
+        store.commit(s).unwrap(); // the page's id (the planted one was discarded by this commit)
+        let (app, got) = ipc_test::invoke_keeping(b.manage(store), "quit_app", serde_json::json!({}));
+        got.unwrap();
+        assert_eq!(fake.calls(), ["exit"]);
+        let left = recovery::tests::files(&app.state::<recovery::Store>());
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn page_start_orphans_the_snapshot_and_reopens_recovery() {
+        let d = tempfile::tempdir().unwrap();
+        let app = mock_builder()
+            .manage(TerminateGuard::default())
+            .manage(recovery::Store::new(Some(d.path().to_path_buf())))
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let s = snap("crashed", 1, "x");
+        let store = app.state::<recovery::Store>();
+        store.commit(s).unwrap();
+        assert!(store.offer().is_none());
+        page_load(&app, tauri::webview::PageLoadEvent::Finished);
+        assert!(store.offer().is_none(), "only a load that starts");
+        page_load(&app, tauri::webview::PageLoadEvent::Started);
+        assert_eq!(store.offer().unwrap().id, "crashed");
+    }
+
+    /// The mock runtime fires no page loads, so check the registration [`run`] makes by reading it.
+    #[test]
+    fn run_registers_the_page_load_hook() {
+        let src = include_str!("lib.rs");
+        let run = &src[src.find("pub fn run()").unwrap()..];
+        let run = &run[..run.find("\n}\n").unwrap()];
+        assert_eq!(run.matches(".on_page_load(|webview, payload| page_load(webview, payload.event()))").count(), 1);
     }
 
     #[test]

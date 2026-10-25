@@ -4,12 +4,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { message } from "@tauri-apps/plugin-dialog";
-import { DocumentController, type ExternalChoice, type Host, type SaveChoice } from "./controller";
+import { Autosave } from "./autosave";
+import { DocumentController, type ExternalChoice, type Host, type SaveChoice, type Snapshot } from "./controller";
 import { setEditableEffect, toggleModeEffect } from "./editor";
-import { fileHost } from "./host";
+import { fileHost, recoveryStore } from "./host";
 import { quitter } from "./quit";
 
-function makeHost(setTitle: (t: string) => void): Host {
+/** `revealed`: the window is visible (the recovery prompt is a sheet on it). */
+function makeHost(setTitle: (t: string) => void, revealed: Promise<void>): Host {
   return {
     ...fileHost(invoke),
     askSaveChanges: async (name): Promise<SaveChoice> => {
@@ -27,6 +29,11 @@ function makeHost(setTitle: (t: string) => void): Host {
     },
     showError: async (title, msg) => void (await message(msg, { title, kind: "error" })),
     setTitle,
+    // Shown by Rust (recovery.rs), failing closed: only an explicit Recover restores.
+    takeRecovery: async () => {
+      await revealed;
+      return invoke<Snapshot | null>("take_recovery");
+    },
   };
 }
 
@@ -41,6 +48,8 @@ function reportTo(host: Host | undefined) {
 async function boot() {
   let view: EditorView | undefined;
   let shown = false;
+  let markRevealed!: () => void;
+  const revealed = new Promise<void>((r) => (markRevealed = r));
   // Show exactly once: before opening the launch file (its error sheet needs a visible
   // parent window), or in `finally` if boot threw earlier.
   const reveal = async () => {
@@ -56,10 +65,11 @@ async function boot() {
     } catch (e) {
       console.error("show failed", e);
     }
+    markRevealed();
   };
   try {
     const win = getCurrentWindow();
-    const host = makeHost((t) => void win.setTitle(t).catch((e) => console.error("setTitle failed", e)));
+    const host = makeHost((t) => void win.setTitle(t).catch((e) => console.error("setTitle failed", e)), revealed);
     const report = reportTo(host);
     const ev = new EditorView({ parent: document.getElementById("editor")! });
     view = ev;
@@ -71,15 +81,23 @@ async function boot() {
       titleTimer = setTimeout(() => controller.refreshTitle(), 150);
     };
 
+    const store = recoveryStore(invoke);
     const controller = new DocumentController(
       host,
       {
         getState: () => ev.state,
         setState: (s) => ev.setState(s),
+        dispatch: (spec) => ev.dispatch(spec),
         setEditable: (on) => ev.dispatch({ effects: setEditableEffect(on) }),
       },
-      scheduleTitle,
+      // Both O(1) timers: neither reads the state nor calls Rust on the keystroke path.
+      () => (scheduleTitle(), autosave.changed()),
+      { ...store, flush: () => autosave.flush() },
     );
+    const autosave = new Autosave(store, controller);
+    // First in the action queue, so a Finder open or quit waits for the answer; it prompts once
+    // the window is visible.
+    void controller.recover().catch(report);
 
     const quit = quitter(controller.closeAndQuit, invoke);
 

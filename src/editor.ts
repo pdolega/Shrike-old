@@ -5,7 +5,7 @@ import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { tags as t } from "@lezer/highlight";
 import { livePreview } from "./livePreview";
-import { documentIdentity, type DocIdentity } from "./bridge";
+import { documentIdentity, getGeneration, type Persisted } from "./bridge";
 
 export type ViewMode = "rendered" | "source";
 
@@ -35,8 +35,13 @@ export const editorKeymap: readonly KeyBinding[] = [
 const editableExtension = (on: boolean): Extension =>
   on ? [] : [EditorView.editable.of(false), EditorState.readOnly.of(true), EditorState.changeFilter.of(() => false)];
 
-/** `identity` omitted = a new document (fresh id, revision 0). */
-export function createEditorState(text: string, mode: ViewMode, onDocChanged?: () => void, identity?: DocIdentity): EditorState {
+/** A transaction made a persisted change (text or #13 payload): the generation moved. */
+export const persistedChange = (u: { state: EditorState; startState: EditorState }): boolean =>
+  getGeneration(u.state) !== getGeneration(u.startState);
+
+/** `identity` omitted = a new document (fresh id, revision 0). `onDocChanged`: after any
+ *  persisted change (text or payload). */
+export function createEditorState(text: string, mode: ViewMode, onDocChanged?: () => void, identity?: Persisted): EditorState {
   return EditorState.create({
     doc: text,
     extensions: [
@@ -47,7 +52,7 @@ export function createEditorState(text: string, mode: ViewMode, onDocChanged?: (
       markdown({ base: markdownLanguage }),
       modeCompartment.of(modeExtension(mode)),
       editableCompartment.of(editableExtension(true)),
-      onDocChanged ? EditorView.updateListener.of((u) => { if (u.docChanged) onDocChanged(); }) : [],
+      onDocChanged ? EditorView.updateListener.of((u) => { if (persistedChange(u)) onDocChanged(); }) : [],
     ],
   });
 }

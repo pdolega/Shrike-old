@@ -1,7 +1,7 @@
 import { describe, expect, test, vi } from "vitest";
 import { EditorSelection, StateEffect, StateField, type EditorState, type TransactionSpec } from "@codemirror/state";
 import { redo, undo } from "@codemirror/commands";
-import { AGENT_USER_EVENT, applyChanges, getIdentity, readDocument, type ApplyError, type Change, type EditTarget } from "./bridge";
+import { AGENT_USER_EVENT, applyChanges, getIdentity, getPersisted, readDocument, type ApplyError, type Change, type EditTarget } from "./bridge";
 import { DocumentController, type ExternalChoice, type Host, type SaveChoice } from "./controller";
 import { createEditorState, setEditableEffect, toggleModeEffect } from "./editor";
 
@@ -25,11 +25,13 @@ function setup(files: Record<string, string> = {}, ask: () => Promise<SaveChoice
     askExternalChange: vi.fn(async () => external),
     showError: vi.fn(async () => {}),
     setTitle: () => {},
+    takeRecovery: async () => null,
   };
   let state!: EditorState;
   const editor = {
     getState: () => state,
     setState: (s: EditorState) => void (state = s),
+    dispatch: (spec: TransactionSpec) => void (state = state.update(spec).state),
     setEditable: (on: boolean) => void (state = state.update({ effects: setEditableEffect(on) }).state),
   };
   const c = new DocumentController(host, editor, () => {});
@@ -95,9 +97,9 @@ describe("identity", () => {
   });
 
   test("a kept identity (Reload/recovery hook) is carried over", () => {
-    const s = createEditorState("x", "source", undefined, { id: "kept", revision: 41 });
+    const s = createEditorState("x", "source", undefined, { id: "kept", revision: 41, generation: 50 });
     expect(getIdentity(s)).toEqual({ id: "kept", revision: 41 });
-    expect(getIdentity(s.update({ changes: { from: 0, insert: "y" } }).state).revision).toBe(42);
+    expect(getPersisted(s.update({ changes: { from: 0, insert: "y" } }).state)).toEqual({ id: "kept", revision: 42, generation: 51 });
   });
 
   test("documentIdentity() with no argument mints a new id per state", () => {

@@ -2,8 +2,10 @@
 //! grants are recorded only by Rust code acting on a user choice:
 //! - the Open / Save / Save As dialogs (`files::pick_open_path`, `files::pick_save_path`),
 //! - CLI and Finder opens ([`Grants::grant_launch`], from `lib.rs`),
-//! - later: restoring a recovered document's original path (#11) and MCP `open_file` consent (#9),
-//!   both via [`Grants::grant`] (read + write, exact canonical path, app-session lifetime).
+//! - the user choosing Recover for a crash snapshot ([`Grants::grant_exact`], #11: the
+//!   snapshot's path, which had a grant when it was committed — `recovery::recovery_commit`),
+//! - later: MCP `open_file` consent (#9), via [`Grants::grant`] (read + write, exact canonical
+//!   path, app-session lifetime).
 //!
 //! Keys are canonical paths and every check re-canonicalizes the requested path, so a symlink
 //! retargeted after its grant resolves to a different (ungranted) file. [`Checked`] carries the
@@ -15,8 +17,9 @@
 //! own lookup used only by the image loader (after containment and symlink checks); [`Grants::check`]
 //! must never consult it, so a folder approval never lets `read_file` read files in that folder.
 //!
-//! #11 seam: recovery storage in the app-support dir needs a narrow rule (that one folder, the
-//! recovery file names #11 defines) checked alongside the file map; not added until #11 exists.
+//! Recovery storage (#11): a narrow rule beside the file map, [`recovery_file`] — only
+//! `<recovery dir>/<document id>.json`, the id a file-name-safe token. `recovery.rs` touches no
+//! other path (plus its own temp files in that dir) and keeps the ordering and persistence.
 
 use std::collections::HashMap;
 use std::fs;
@@ -82,9 +85,17 @@ impl Grants {
         self.insert(path, Access::READ_WRITE)
     }
 
-    /// Test hook: key `path` exactly as given (as a grant made before the file existed would).
-    #[cfg(test)]
-    fn files_insert_raw(&self, path: &Path) {
+    /// Whether `path` is a key of the table exactly as given (the document's canonical path): no
+    /// resolution, so no I/O and no failure for a document whose folder moved.
+    pub fn is_granted(&self, path: &Path) -> bool {
+        self.table().files.contains_key(path)
+    }
+
+    /// Grant `path` exactly as given, without resolving it (e.g. a recovered document's stored
+    /// canonical path, #11). Every check re-canonicalizes the requested path and looks the result
+    /// up, so the key matches only while `path` still resolves to itself: a symlink swapped in or a
+    /// folder moved makes a save report the mismatch instead of writing elsewhere.
+    pub fn grant_exact(&self, path: &Path) {
         self.table().files.insert(path.to_path_buf(), Access::READ_WRITE);
     }
 
@@ -182,6 +193,17 @@ pub fn resolve(path: &Path) -> io::Result<PathBuf> {
             Ok(fs::canonicalize(parent_dir(path))?.join(name))
         }
     }
+}
+
+/// The only file recovery may touch for document `id` (#11): `<dir>/<id>.json`. Ids are UUIDs
+/// (bridge.ts); anything that isn't a plain file-name-safe token is refused, so the webview can't
+/// name a file outside the recovery dir.
+pub fn recovery_file(dir: &Path, id: &str) -> Result<PathBuf, String> {
+    let ok = (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if !ok {
+        return Err(format!("Invalid document id {id:?}."));
+    }
+    Ok(dir.join(format!("{id}.json")))
 }
 
 /// The folder `path` lives in ("." for a bare file name).
@@ -433,7 +455,7 @@ pub(crate) mod tests {
         let m = fs::metadata(&on_disk).unwrap();
         let id = (m.dev(), m.ino());
         let g = Grants::default();
-        g.files_insert_raw(&key);
+        g.grant_exact(&key);
         assert!(g.check(&on_disk, Op::Write).is_err()); // key spelling only, as after a new-file grant
         assert_eq!(g.grant_written(&key, id), on_disk);
         assert_eq!(g.check(&on_disk, Op::Write).unwrap().path, on_disk);
@@ -444,9 +466,49 @@ pub(crate) mod tests {
         let (_d, dir) = dir();
         let Some((key, on_disk)) = cafe(&dir, "secret") else { return };
         let g = Grants::default();
-        g.files_insert_raw(&key);
+        g.grant_exact(&key);
         let other = fs::metadata(dir.as_path()).unwrap();
         g.grant_written(&key, (other.dev(), other.ino()));
         assert!(g.check(&on_disk, Op::Read).is_err());
+    }
+
+    #[test]
+    fn recovery_file_is_only_an_id_json_in_the_dir() {
+        let d = Path::new("/r");
+        assert_eq!(recovery_file(d, "0b9e2b4c-6d1f-4c8e").unwrap(), Path::new("/r/0b9e2b4c-6d1f-4c8e.json"));
+        for id in ["", "..", "../x", "a/b", "a.json", "a b", "é", &"a".repeat(65)] {
+            assert!(recovery_file(d, id).is_err(), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn recovered_path_with_a_symlink_swapped_in_is_not_followed() {
+        let (_t, d) = dir();
+        let a = d.join("a.md");
+        let other = d.join("other.md");
+        fs::write(&a, "doc").unwrap();
+        fs::write(&other, "someone else's").unwrap();
+        fs::remove_file(&a).unwrap();
+        symlink(&other, &a).unwrap(); // between runs
+        let g = Grants::default();
+        g.grant_exact(&a);
+        assert!(g.check(&a, Op::Write).is_err(), "resolves to other.md: not granted");
+        assert!(g.check(&other, Op::Write).is_err());
+        assert!(write_granted(&g, &a, "mine").is_err());
+        assert_eq!(fs::read_to_string(&other).unwrap(), "someone else's");
+        // The original back: the grant applies again.
+        fs::remove_file(&a).unwrap();
+        fs::write(&a, "doc").unwrap();
+        assert!(g.check(&a, Op::Write).is_ok());
+    }
+
+    #[test]
+    fn recovered_path_that_still_resolves_to_itself_is_granted() {
+        let (_t, d) = dir();
+        let a = d.join("a.md");
+        fs::write(&a, "doc").unwrap();
+        let g = Grants::default();
+        g.grant_exact(&a);
+        assert_eq!(read_granted(&g, &a).unwrap(), "doc");
     }
 }
