@@ -1,0 +1,12 @@
+{
+  "type": "object",
+  "required": ["documentId", "revision", "path", "length", "alreadyOpen"],
+  "additionalProperties": false,
+  "properties": {
+    "documentId":  { "type": "string" },
+    "revision":    { "type": "integer", "minimum": 0 },
+    "path":        { "type": "string", "description": "canonical path now open" },
+    "length":      { "type": "integer", "minimum": 0, "description": "UTF-16 units" },
+    "alreadyOpen": { "type": "boolean", "description": "true = it was already the open document; nothing reloaded" }
+  }
+}

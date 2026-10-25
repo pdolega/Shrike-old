@@ -5,6 +5,8 @@
   --muted: #8a857c;
   --accent: #3b6ea8;
   --code-bg: rgba(0, 0, 0, 0.05);
+  --agent-edit: rgba(214, 160, 30, 0.22);
+  --agent-del: #b5761a;
   color-scheme: light dark;
 }
 @media (prefers-color-scheme: dark) {
@@ -14,6 +16,8 @@
     --muted: #7d8193;
     --accent: #8db4e2;
     --code-bg: rgba(255, 255, 255, 0.06);
+    --agent-edit: rgba(240, 190, 70, 0.2);
+    --agent-del: #e0a94c;
   }
 }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
@@ -49,3 +53,7 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 .cm-image img { max-width: 100%; max-height: 70vh; vertical-align: bottom; border-radius: 3px; }
 .cm-image-placeholder { margin-left: 0.6ch; padding: 0 6px; border: 1px dashed var(--muted); border-radius: 4px; color: var(--muted); font: 12px -apple-system, system-ui, sans-serif; user-select: none; }
 .cm-image-allow { margin-left: 6px; font: inherit; padding: 0 6px; border: 1px solid var(--muted); border-radius: 4px; background: var(--code-bg); color: var(--fg); cursor: pointer; }
+
+/* Agent edits (#9): marked until saved or undone. */
+.cm-agent-edit { background: var(--agent-edit); border-radius: 2px; }
+.cm-agent-del { color: var(--agent-del); font-size: 0.8em; padding: 0 1px; }

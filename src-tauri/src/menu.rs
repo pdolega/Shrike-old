@@ -33,6 +33,9 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .copy()
         .paste()
         .select_all()
+        .separator()
+        .item(&item(app, "next_agent_change", "Next Agent Change", "CmdOrCtrl+Alt+]")?)
+        .item(&item(app, "prev_agent_change", "Previous Agent Change", "CmdOrCtrl+Alt+[")?)
         .build()?;
     let view = SubmenuBuilder::new(app, "View")
         .item(&item(app, "toggle_view", "Toggle Source View", "CmdOrCtrl+/")?)

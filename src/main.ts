@@ -7,6 +7,8 @@ import { message } from "@tauri-apps/plugin-dialog";
 import { Autosave } from "./autosave";
 import { DocumentController, type ExternalChoice, type Host, type SaveChoice, type Snapshot } from "./controller";
 import { setEditableEffect, toggleModeEffect } from "./editor";
+import { nextAgentChange, previousAgentChange } from "./agentMarks";
+import { installMcp } from "./mcp";
 import { fileHost, imageHost, recoveryStore } from "./host";
 import { imageCache, setImageHost } from "./images";
 import { quitter } from "./quit";
@@ -36,6 +38,19 @@ function makeHost(setTitle: (t: string) => void, revealed: Promise<void>): Host 
       return invoke<Snapshot | null>("take_recovery");
     },
   };
+}
+
+/** Resolves when the IME composition in `view` ends, or after `ms`. */
+function compositionEnd(view: EditorView, ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      view.contentDOM.removeEventListener("compositionend", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    view.contentDOM.addEventListener("compositionend", done);
+  });
 }
 
 /** Last-resort handler for controller/dialog failures: never leave a promise rejection unhandled. */
@@ -116,6 +131,8 @@ async function boot() {
       close: quit, // single-window app: close = quit
       quit,
       toggle_view: () => ev.dispatch({ effects: toggleModeEffect(ev.state) }),
+      next_agent_change: () => void nextAgentChange(ev),
+      prev_agent_change: () => void previousAgentChange(ev),
     };
     const run = (id: string) => {
       try {
@@ -156,6 +173,15 @@ async function boot() {
       launch = initial;
       await controller.openPath(initial).catch(report);
       launch = null;
+    }
+    // MCP (#9), only now: agents never see the throwaway Untitled document while the launch file
+    // loads. Until mcp_ready, Rust answers `busy`; if installing fails, it stays so and the editor
+    // still works.
+    try {
+      await installMcp({ view: ev, controller, compositionEnd: (ms) => compositionEnd(ev, ms) }, listen, invoke);
+      await invoke("mcp_ready");
+    } catch (e) {
+      console.error("Shrike: MCP unavailable", e);
     }
   } catch (e) {
     console.error("boot failed", e);

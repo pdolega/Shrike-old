@@ -4,7 +4,7 @@
 //! - CLI and Finder opens ([`Grants::grant_launch`], from `lib.rs`),
 //! - the user choosing Recover for a crash snapshot ([`Grants::grant_recovered`], #11: the
 //!   snapshot's path, which had a grant when it was committed — `recovery::recovery_commit`),
-//! - later: MCP `open_file` consent (#9), via [`Grants::grant`] (read + write, exact canonical
+//! - MCP `open_file` consent (#9), via [`Grants::grant_mcp`] (read + write, exact canonical
 //!   path, app-session lifetime).
 //! - The image folder panel (#18, `images::pick_image_folder`), via [`Grants::grant_image_folder`]:
 //!   a folder kind of its own (below).
@@ -122,6 +122,12 @@ impl Grants {
         // Every check re-canonicalizes the requested path and looks the result up, so the raw key
         // matches only while `path` still resolves to itself.
         self.table().files.insert(path.to_path_buf(), Access::READ_WRITE);
+    }
+
+    /// Grant a file the user approved for an MCP client's `open_file` (#9): read + write on exactly
+    /// `canonical` (already `realpath`ed and checked open by the caller), for this app session.
+    pub fn grant_mcp(&self, canonical: &Path) {
+        self.table().files.insert(canonical.to_path_buf(), Access::READ_WRITE);
     }
 
     /// Grant reading images under the folder at `dir` (#18; the user picked it in the image folder

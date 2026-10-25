@@ -2,6 +2,7 @@
 name = "shrike"
 version = "0.0.1"
 edition = "2021"
+rust-version = "1.90"
 
 [lib]
 name = "shrike_lib"
@@ -20,16 +21,24 @@ serde_json = "1"
 # Same version as tauri-plugin-dialog; used directly for the external-change prompt (prompt.rs).
 rfd = { version = "0.16", default-features = false }
 raw-window-handle = "0.6"
-# Images (#18): a deadline on the blocking read.
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+# MCP (#9): the stdio shim's server SDK (schemas are hand-written: no macros) and the app endpoint.
+rmcp = { version = "=3.5.1", default-features = false, features = ["server", "transport-io"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "sync", "time"] }
+tokio-util = "0.7"
+async-trait = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDate", "NSObjCRuntime", "NSRunLoop", "NSString"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSResponder", "NSRunningApplication"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDate", "NSNotification", "NSObjCRuntime", "NSOperation", "NSRunLoop", "NSString", "NSThread", "block2"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAlert", "NSApplication", "NSButton", "NSControl", "NSEvent", "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "block2"] }
+block2 = "0.6"
+# Already in the graph via tao; CF types for the Security.framework calls (mcp/identity.rs).
+core-foundation = "0.10"
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
+rmcp = { version = "=3.5.1", default-features = false, features = ["client", "server", "transport-io", "transport-async-rw"] }
+jsonschema = "0.59"
 
 [profile.release]
 lto = true

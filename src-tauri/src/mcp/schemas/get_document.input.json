@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "properties": {
+    "from":      { "type": "integer", "minimum": 0, "description": "UTF-16 offset; default 0" },
+    "maxLength": { "type": "integer", "minimum": 2, "maximum": 32000, "description": "default 16000" },
+    "documentId": { "type": "string", "description": "when paging: the documentId of the first page" },
+    "revision":  { "type": "integer", "minimum": 0, "description": "when paging: the revision of the first page" }
+  },
+  "dependentRequired": { "revision": ["documentId"], "documentId": ["revision"] },
+  "additionalProperties": false
+}

@@ -227,6 +227,15 @@ shim → app  {"type":"cancel","id":7}
     keys are trivially changed (copy to a new path, new launcher), Team keys aren't.
   - Same-user processes are not a security boundary on macOS (pid reuse, ptrace, an attacker
     running the real client); this is consent, not authentication.
+    - Accepted residual (#9 review): a same-user program can spawn the shim, then `exec` the real
+      client (a process keeps its pid across `exec`) while a forked sibling drives the shim's
+      stdio; the sheet then shows the real client's verified Team identity. Pinning identity at
+      connect doesn't close it (the parent can `exec` before the shim connects).
+    - Accepted residual (#9 review): grants are keyed by canonical path, not by file identity. A
+      same-user program that can write the directory can put another file under a granted name;
+      by hard link this re-prompts (a file with other names never reuses a grant), by rename it
+      does not. Keying grants by (device, inode) would re-prompt after every atomic save,
+      Shrike's own included (temp file + rename changes the inode).
   - Approval is shown and recorded in Rust; the webview has no API to approve.
   - Concurrent first calls on one connection wait for the same decision.
 - **Client identity.** <a id="client-identity"></a>
@@ -546,7 +555,8 @@ Semantics:
   - `out_of_range` — `from > to`, beyond `length`, or inside a surrogate pair.
   - `no_match` / `ambiguous_match` — `oldText` occurs 0 / >1 times. Occurrences are counted
     with overlaps (search restarts at match start + 1): `"aa"` in `"aaa"` is 2 →
-    `ambiguous_match`. Message gives the count.
+    `ambiguous_match`. Counting stops at the second occurrence (more could take minutes on
+    repetitive text), so the message says "more than once", not a count (#9 review).
   - `overlapping_edits` — two resolved ranges overlap (touching is fine; equal insertion points
     keep input order).
   - `closing` — quit was approved; the editor is frozen. Checked first, before `busy`, for every
@@ -590,10 +600,26 @@ Semantics:
     redo.
   - The window title shows `name.md • — edited by agent` while any mark exists.
   - Two clearing effects, neither with an inverse:
-    - **Save → `retireAgentMarks(maxIdIssued)`**: clears all marks and records `retiredBelow` in the
-      field state; any later `add`/`setAgentMarks` for an id ≤ `retiredBelow` (e.g. replayed by
-      undo/redo across the save) is ignored. After a save the marked text *is* the saved text, so
-      undo/redo across the save never re-marks it — nothing unsaved and unseen is left.
+    - **Save → `retireAgentMarks(marks)`**, `marks` = the current marks (id + ranges) of the agent
+      edits marked in the written snapshot: clears those marks and records, per id, exactly the
+      saved text ranges and deletion points in the field state. They map through later changes
+      like marks, except that text inserted by a later change is never saved text: a saved span
+      is split around every insertion inside it. A later `add`/`setAgentMarks` of that id (e.g.
+      replayed by undo/redo across the save) marks only what lies outside its saved ranges and
+      saved deletion points; other ids — every fresh agent edit — are never affected. A change
+      that touches saved ranges gets an inverse effect restoring them, so deleting saved agent
+      text and undoing never re-marks it. Unsaved agent text — an edit undone before the save or
+      redone during it, a part of a partly saved edit deleted before the save and restored by
+      undo, a fresh agent edit inside or at the place of saved agent text — stays marked; nothing
+      unsaved and unseen is left (#9 review rounds 3–4 and verification). Cost: mapping the saved
+      ranges per transaction is O(saved ranges of this document).
+    - **Known limitation (#9 verification re-check):** marks are retired by edit id + the ranges
+      a save wrote, not per character against the last saved state. After undo/redo across a
+      save, or edits during a pending save, an agent highlight (or ⌫) can be missing or reappear
+      (e.g. a saved agent deletion whose point undo moves back; text restored into the buffer
+      while the write is pending; text saved earlier but left out of a later save). Highlights
+      never affect what is written: the text, the dirty dot and every save/close guard are always
+      right. Exact per-character tracking is left to a later issue.
     - **Document becomes clean (not by saving) → `clearAgentMarks`**: clears the visible marks but
       retires nothing, so the undo/redo inverse effects still restore them when the text becomes
       unsaved agent text again (agent edit on a clean doc → ⌘Z → clean → ⌘⇧Z → marked again).
@@ -729,12 +755,12 @@ agent-edit marks.
 
 ## Setup (README, done in #9)
 
-Binary path: `/Applications/Shrike.app/Contents/MacOS/<binary>` (exact name confirmed from the
-built bundle in #9).
+Binary path: `/Applications/Shrike.app/Contents/MacOS/shrike` (name confirmed from the built
+bundle in #9).
 
-- Claude Code: `claude mcp add --scope user shrike -- /Applications/Shrike.app/Contents/MacOS/<binary> --mcp`
+- Claude Code: `claude mcp add --scope user shrike -- /Applications/Shrike.app/Contents/MacOS/shrike --mcp`
 - Claude Desktop: `~/Library/Application Support/Claude/claude_desktop_config.json` →
-  `{"mcpServers":{"shrike":{"command":"/Applications/Shrike.app/Contents/MacOS/<binary>","args":["--mcp"]}}}`
+  `{"mcpServers":{"shrike":{"command":"/Applications/Shrike.app/Contents/MacOS/shrike","args":["--mcp"]}}}`
 - Cursor: `~/.cursor/mcp.json` (or a project's `.cursor/mcp.json`, which Cursor asks to approve),
   same `mcpServers` entry.
 
