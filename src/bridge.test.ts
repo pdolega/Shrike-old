@@ -2,20 +2,27 @@ import { describe, expect, test, vi } from "vitest";
 import { EditorSelection, StateEffect, StateField, type EditorState, type TransactionSpec } from "@codemirror/state";
 import { redo, undo } from "@codemirror/commands";
 import { AGENT_USER_EVENT, applyChanges, getIdentity, readDocument, type ApplyError, type Change, type EditTarget } from "./bridge";
-import { DocumentController, type Host, type SaveChoice } from "./controller";
+import { DocumentController, type ExternalChoice, type Host, type SaveChoice } from "./controller";
 import { createEditorState, setEditableEffect, toggleModeEffect } from "./editor";
 
 /** A controller over a real EditorState (no DOM in this test env); the target dispatches like a view. */
 function setup(files: Record<string, string> = {}, ask: () => Promise<SaveChoice> = async () => "discard") {
+  // Baseline = the file's contents (enough here; controller.test.ts models identity).
+  let external: ExternalChoice = "cancel";
   const host: Host = {
     readFile: vi.fn(async (p: string) => {
       if (!(p in files)) throw `Could not read ${p}`;
-      return files[p];
+      return { text: files[p], baseline: files[p] };
     }),
-    writeFile: vi.fn(async (p: string, c: string) => ((files[p] = c), p)),
+    writeFile: vi.fn(async (p: string, c: string, baseline: string | null) => {
+      if (baseline !== null && files[p] !== baseline) return { status: p in files ? "changed" as const : "deleted" as const };
+      files[p] = c;
+      return { status: "saved" as const, path: p, baseline: c };
+    }),
     pickOpenPath: vi.fn(async () => Object.keys(files)[0] ?? null),
     pickSavePath: vi.fn(async () => "/tmp/new.md"),
     askSaveChanges: vi.fn(ask),
+    askExternalChange: vi.fn(async () => external),
     showError: vi.fn(async () => {}),
     setTitle: () => {},
   };
@@ -45,7 +52,8 @@ function setup(files: Record<string, string> = {}, ask: () => Promise<SaveChoice
     expect(state).toBe(before);
     return r;
   };
-  return { c, files, target, type, run, text, rejects, getState: () => state };
+  const onExternalChange = (choice: ExternalChoice) => void (external = choice);
+  return { c, host, files, target, type, run, text, rejects, onExternalChange, getState: () => state };
 }
 
 /** Read, then apply against what was read (the agent's view of the doc). */
@@ -416,6 +424,25 @@ describe("applyChanges", () => {
     expect(r.ok).toBe(true);
     expect(seen).toEqual([{ docChanged: true, marks: [7, 8], userEvent: true }]);
     expect(getState().doc.toString()).toBe("aBc");
+  });
+});
+
+describe("Reload (#10)", () => {
+  test("an agent edit at the pre-Reload revision → stale_revision; the same id at the new revision applies", async () => {
+    const { c, files, type, rejects, onExternalChange, target, text, getState } = setup({ "/a.md": "A" });
+    await c.openPath("/a.md");
+    type("x");
+    const held = getIdentity(getState()); // the agent read the dirty buffer
+    files["/a.md"] = "theirs"; // external change (baseline = contents here)
+    onExternalChange("reload");
+    expect(await c.save()).toBe(false);
+    expect(text()).toBe("theirs");
+    rejects("stale_revision", [{ from: 0, to: 0, insert: "late " }], held);
+    const now = getIdentity(getState());
+    expect(now.id).toBe(held.id);
+    expect(now.revision).toBeGreaterThan(held.revision);
+    expect(applyChanges(target, now.id, now.revision, [{ from: 0, to: 0, insert: ">" }])).toEqual({ ok: true, revision: now.revision + 1 });
+    expect(text()).toBe(">theirs");
   });
 });
 

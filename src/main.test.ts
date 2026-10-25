@@ -49,15 +49,27 @@ beforeAll(async () => {
   }
 });
 
-test("production Host forwards write_file's canonical path", async () => {
-  probe.invoke.mockResolvedValueOnce("/d/real.md");
-  await expect(probe.host!.writeFile("/d/notes.md", "new")).resolves.toBe("/d/real.md");
-  expect(probe.invoke).toHaveBeenLastCalledWith("write_file", { path: "/d/notes.md", contents: "new" });
+test("production Host forwards write_file's canonical path and baseline", async () => {
+  const saved = { status: "saved", path: "/d/real.md", baseline: "b2" };
+  probe.invoke.mockResolvedValueOnce(saved);
+  await expect(probe.host!.writeFile("/d/notes.md", "new", "b1")).resolves.toEqual(saved);
+  expect(probe.invoke).toHaveBeenLastCalledWith("write_file", { path: "/d/notes.md", contents: "new", baseline: "b1" });
 });
 
 test("production Host propagates write_file failure", async () => {
   probe.invoke.mockRejectedValueOnce("Could not save /d/notes.md: disk full");
-  await expect(probe.host!.writeFile("/d/notes.md", "new")).rejects.toBe("Could not save /d/notes.md: disk full");
+  await expect(probe.host!.writeFile("/d/notes.md", "new", null)).rejects.toBe("Could not save /d/notes.md: disk full");
+});
+
+test("external-change prompt goes to ask_external_change; anything but overwrite/reload is cancel", async () => {
+  const cases: [unknown, string][] = [["overwrite", "overwrite"], ["reload", "reload"], ["cancel", "cancel"], ["Overwrite", "cancel"], [null, "cancel"], [undefined, "cancel"], [{}, "cancel"]];
+  for (const [answer, choice] of cases) {
+    probe.invoke.mockResolvedValueOnce(answer);
+    await expect(probe.host!.askExternalChange("a.md", "deleted")).resolves.toBe(choice);
+    expect(probe.invoke).toHaveBeenLastCalledWith("ask_external_change", { name: "a.md", change: "deleted" });
+  }
+  probe.invoke.mockRejectedValueOnce("dialog failed");
+  await expect(probe.host!.askExternalChange("a.md", "changed")).rejects.toBe("dialog failed");
 });
 
 test("menu quit runs the guard; cancel replies quit_cancelled, approval invokes quit_app", async () => {

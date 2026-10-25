@@ -3,41 +3,61 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import type { EditorState } from "@codemirror/state";
 import { undo } from "@codemirror/commands";
-import { DocumentController, displayName, type Host, type SaveChoice } from "./controller";
+import { getIdentity } from "./bridge";
+import { DocumentController, displayName, type ExternalChoice, type Host, type Recovery, type SaveChoice } from "./controller";
 
 type Opts = {
   files?: Record<string, string>;
   choice?: SaveChoice;
+  /** Answer to the Overwrite / Reload / Cancel prompt. */
+  external?: ExternalChoice;
   savePath?: string | null;
   writeFails?: boolean;
   /** What writeFile reports as realpath(written path); default: the path itself. */
   realpath?: Record<string, string>;
   duringRead?: () => void;
   duringWrite?: () => void;
+  recovery?: Recovery;
 };
 
 function setup(opts: Opts = {}) {
   const files: Record<string, string> = { ...(opts.files ?? {}) };
   const errors: string[] = [];
   const titles: string[] = [];
+  // Stand-in for (dev, ino, mtime, size): bumped by our writes and by `external`. Assigning
+  // `files[p]` directly changes the bytes without it (as if unobserved).
+  const versions: Record<string, number> = {};
+  let clock = 0;
+  const stamp = (p: string) => `${p}#${versions[p] ?? 0}`;
+  /** Another process rewrites `p`. */
+  const external = (p: string, text: string) => {
+    files[p] = text;
+    versions[p] = ++clock;
+  };
   const host: Host = {
     readFile: vi.fn(async (p: string) => {
       await Promise.resolve();
       opts.duringRead?.();
       if (!(p in files)) throw `Could not read ${p}`;
-      return files[p];
+      return { text: files[p], baseline: stamp(p) };
     }),
-    writeFile: vi.fn(async (p: string, c: string) => {
+    writeFile: vi.fn(async (p: string, c: string, baseline: string | null) => {
       await Promise.resolve();
       opts.duringWrite?.();
       if (opts.writeFails) throw `Could not save ${p}`;
       const real = opts.realpath?.[p] ?? p;
+      if (baseline !== null) {
+        if (!(real in files)) return { status: "deleted" as const };
+        if (stamp(real) !== baseline) return { status: "changed" as const };
+      }
       files[real] = c;
-      return real;
+      versions[real] = ++clock;
+      return { status: "saved" as const, path: real, baseline: stamp(real) };
     }),
     pickOpenPath: vi.fn(async () => Object.keys(files)[0] ?? null),
     pickSavePath: vi.fn(async () => (opts.savePath === undefined ? "/tmp/new.md" : opts.savePath)),
     askSaveChanges: vi.fn(async () => opts.choice ?? "cancel"),
+    askExternalChange: vi.fn(async () => opts.external ?? "cancel"),
     showError: vi.fn(async (_t: string, m: string) => void errors.push(m)),
     setTitle: (t: string) => void titles.push(t),
   };
@@ -48,12 +68,12 @@ function setup(opts: Opts = {}) {
     setState: (s: EditorState) => void (state = s),
     setEditable: (on: boolean) => void (editable = on),
   };
-  const c = new DocumentController(host, editor, () => {});
+  const c = new DocumentController(host, editor, () => {}, opts.recovery);
   const type = (text: string) => {
     state = state.update({ changes: { from: state.doc.length, insert: text }, userEvent: "input.type" }).state;
   };
   const text = () => state.doc.toString();
-  return { c, host, files, errors, titles, type, text, getState: () => state, setState: editor.setState, isEditable: () => editable };
+  return { c, host, files, errors, titles, type, text, external, getState: () => state, setState: editor.setState, isEditable: () => editable };
 }
 
 test("displayName", () => {
@@ -187,12 +207,12 @@ describe("save", () => {
     const { c, host, files, titles, type } = setup({ savePath: "/d/notes.md", realpath: { "/d/notes.md": "/d/real.md" } });
     type("x");
     expect(await c.saveAs()).toBe(true);
-    expect(host.writeFile).toHaveBeenCalledWith("/d/notes.md", "x");
+    expect(host.writeFile).toHaveBeenCalledWith("/d/notes.md", "x", null);
     expect(c.path).toBe("/d/real.md");
     expect(titles.at(-1)).toBe("real.md");
     type("y");
     expect(await c.save()).toBe(true);
-    expect(host.writeFile).toHaveBeenLastCalledWith("/d/real.md", "xy");
+    expect(host.writeFile).toHaveBeenLastCalledWith("/d/real.md", "xy", "/d/real.md#1");
     expect(files["/d/real.md"]).toBe("xy");
   });
   test("save-as cancelled → false, still dirty, nothing written", async () => {
@@ -324,6 +344,254 @@ describe("closeAndQuit", () => {
     expect(isEditable()).toBe(true);
     await c.newDocument();
     expect(c.path).toBeNull();
+  });
+});
+
+describe("external changes (#10)", () => {
+  /** /a.md opened, then edited to "Ax". */
+  async function opened(opts: Opts = {}) {
+    const ctx = setup({ files: { "/a.md": "A" }, ...opts });
+    await ctx.c.openPath("/a.md");
+    ctx.type("x");
+    return ctx;
+  }
+
+  test("own saves don't prompt: save, type, save again", async () => {
+    const { c, host, files, type } = await opened();
+    expect(await c.save()).toBe(true);
+    type("y");
+    expect(await c.save()).toBe(true);
+    expect(files["/a.md"]).toBe("Axy");
+    expect(host.askExternalChange).not.toHaveBeenCalled();
+  });
+
+  test("modified since load → prompt; Cancel writes nothing and keeps the buffer dirty", async () => {
+    const { c, host, files, text, external } = await opened({ external: "cancel" });
+    external("/a.md", "theirs");
+    expect(await c.save()).toBe(false);
+    expect(host.askExternalChange).toHaveBeenCalledExactlyOnceWith("a.md", "changed");
+    expect(files["/a.md"]).toBe("theirs");
+    expect(text()).toBe("Ax");
+    expect(c.isDirty()).toBe(true);
+  });
+
+  test("modified since our last save → prompt", async () => {
+    const { c, host, type, external } = await opened();
+    expect(await c.save()).toBe(true);
+    external("/a.md", "theirs");
+    type("y");
+    expect(await c.save()).toBe(false);
+    expect(host.askExternalChange).toHaveBeenCalledExactlyOnceWith("a.md", "changed");
+  });
+
+  test("deleted since load → prompt; Overwrite recreates it, and the next save doesn't prompt", async () => {
+    const { c, host, files, type } = await opened({ external: "overwrite" });
+    delete files["/a.md"];
+    expect(await c.save()).toBe(true);
+    expect(host.askExternalChange).toHaveBeenCalledExactlyOnceWith("a.md", "deleted");
+    expect(files["/a.md"]).toBe("Ax");
+    expect(c.isDirty()).toBe(false);
+    type("y");
+    expect(await c.save()).toBe(true);
+    expect(host.askExternalChange).toHaveBeenCalledOnce();
+  });
+
+  test("Overwrite writes over the external change, unchecked; the next save doesn't prompt", async () => {
+    const { c, host, files, type, external } = await opened({ external: "overwrite" });
+    external("/a.md", "theirs");
+    expect(await c.save()).toBe(true);
+    expect(files["/a.md"]).toBe("Ax");
+    expect(host.writeFile).toHaveBeenLastCalledWith("/a.md", "Ax", null);
+    type("y");
+    expect(await c.save()).toBe(true);
+    expect(files["/a.md"]).toBe("Axy");
+    expect(host.askExternalChange).toHaveBeenCalledOnce();
+  });
+
+  test("Reload: buffer replaced by the file (decoded), clean, nothing written, same document id", async () => {
+    const { c, host, files, text, getState, external } = await opened({ external: "reload" });
+    const before = getIdentity(getState());
+    external("/a.md", "\uFEFFtheirs\r\nline\r\n");
+    expect(await c.save()).toBe(false); // not saved: a guard waiting on this save stops
+    expect(text()).toBe("theirs\nline\n");
+    expect(c.isDirty()).toBe(false);
+    expect(c.path).toBe("/a.md");
+    expect(c.title()).toBe("a.md");
+    expect(files["/a.md"]).toBe("\uFEFFtheirs\r\nline\r\n");
+    expect(host.writeFile).toHaveBeenCalledOnce();
+    const after = getIdentity(getState());
+    expect(after.id).toBe(before.id);
+    expect(after.revision).toBeGreaterThan(before.revision);
+    // Its format is the file's now: saving re-encodes with BOM + CRLF, and doesn't prompt.
+    expect(await c.save()).toBe(true);
+    expect(files["/a.md"]).toBe("\uFEFFtheirs\r\nline\r\n");
+    expect(host.askExternalChange).toHaveBeenCalledOnce();
+  });
+
+  test("Reload runs inside the save: no second queue entry, no Save/Don't Save guard, no deadlock", async () => {
+    const { c, host, text, external } = await opened({ external: "reload" });
+    external("/a.md", "theirs");
+    let settled = false;
+    const saving = c.save().finally(() => (settled = true));
+    await vi.waitFor(() => expect(settled).toBe(true), { timeout: 500 });
+    expect(await saving).toBe(false);
+    expect(text()).toBe("theirs");
+    expect(host.askSaveChanges).not.toHaveBeenCalled();
+    expect(c.isBusy()).toBe(false);
+  });
+
+  test("Reload from a quit guard's Save: no deadlock, no exit (the save didn't happen)", async () => {
+    const { c, text, external } = await opened({ choice: "save", external: "reload" });
+    external("/a.md", "theirs");
+    const exit = vi.fn(async () => {});
+    let settled = false;
+    const quitting = c.closeAndQuit(exit).finally(() => (settled = true));
+    await vi.waitFor(() => expect(settled).toBe(true), { timeout: 500 });
+    expect(await quitting).toBe(false);
+    expect(exit).not.toHaveBeenCalled();
+    expect(text()).toBe("theirs");
+  });
+
+  test("Reload of a deleted file: buffer, dirty state, path and identity kept; error shown", async () => {
+    const recovery = { discarded: vi.fn() };
+    const ctx = await opened({ external: "reload", recovery });
+    const { c } = ctx;
+    const before = ctx.getState();
+    delete ctx.files["/a.md"];
+    expect(await c.save()).toBe(false);
+    expect(ctx.host.askExternalChange).toHaveBeenCalledWith("a.md", "deleted");
+    expect(ctx.getState()).toBe(before);
+    expect(c.isDirty()).toBe(true);
+    expect(c.path).toBe("/a.md");
+    expect(ctx.errors.at(-1)).toContain("Could not read /a.md");
+    expect(recovery.discarded).not.toHaveBeenCalled();
+    // Recreated elsewhere: the next save still checks against the original baseline, prompts again,
+    // and Cancel leaves both versions intact.
+    ctx.external("/a.md", "restored by another program");
+    vi.mocked(ctx.host.askExternalChange).mockResolvedValueOnce("cancel");
+    expect(await c.save()).toBe(false);
+    expect(ctx.host.writeFile).toHaveBeenLastCalledWith("/a.md", "Ax", "/a.md#0");
+    expect(ctx.host.askExternalChange).toHaveBeenCalledTimes(2);
+    expect(ctx.files["/a.md"]).toBe("restored by another program");
+    expect(ctx.text()).toBe("Ax");
+    expect(c.isDirty()).toBe(true);
+  });
+
+  test("a failing prompt fails closed: nothing written, buffer dirty", async () => {
+    const { c, host, files, external } = await opened();
+    vi.mocked(host.askExternalChange).mockRejectedValueOnce("dialog failed");
+    external("/a.md", "theirs");
+    await expect(c.save()).rejects.toBe("dialog failed");
+    expect(files["/a.md"]).toBe("theirs");
+    expect(host.writeFile).toHaveBeenCalledOnce();
+    expect(c.isDirty()).toBe(true);
+    expect(c.isBusy()).toBe(false);
+  });
+
+  test("Reload: typing during the read is not dropped", async () => {
+    let ctx!: Awaited<ReturnType<typeof opened>>;
+    let typing = false;
+    ctx = await opened({ external: "reload", duringRead: () => { if (typing) ctx.type("late"); } });
+    ctx.external("/a.md", "theirs");
+    typing = true;
+    expect(await ctx.c.save()).toBe(false);
+    expect(ctx.text()).toBe("Axlate");
+    expect(ctx.c.isDirty()).toBe(true);
+    expect(ctx.host.showError).toHaveBeenCalledExactlyOnceWith("File not reloaded", expect.stringContaining("changes were kept"));
+  });
+
+  test("undo after Reload doesn't bring back the pre-reload text", async () => {
+    const { c, text, getState, setState, external } = await opened({ external: "reload" });
+    external("/a.md", "theirs");
+    await c.save();
+    let s = getState();
+    expect(undo({ state: s, dispatch: (tr) => (s = tr.state) })).toBe(false);
+    setState(s);
+    expect(text()).toBe("theirs");
+  });
+
+  test("Reload reports a discard to recovery (#11) with the high-water; the new revision is past it", async () => {
+    const recovery = { discarded: vi.fn() };
+    const ctx = await opened({ external: "reload", recovery });
+    const { c } = ctx;
+    ctx.type("y");
+    const { id, revision } = getIdentity(ctx.getState());
+    expect(c.revisionHighWater()).toBe(revision);
+    ctx.external("/a.md", "theirs");
+    await c.save();
+    expect(recovery.discarded).toHaveBeenCalledExactlyOnceWith(id, revision);
+    expect(getIdentity(ctx.getState())).toEqual({ id, revision: revision + 1 });
+    expect(c.revisionHighWater()).toBe(revision + 1);
+    // A second Reload continues past the first.
+    ctx.type("z");
+    ctx.external("/a.md", "again");
+    await c.save();
+    expect(recovery.discarded).toHaveBeenLastCalledWith(id, revision + 2);
+    expect(getIdentity(ctx.getState()).revision).toBe(revision + 3);
+  });
+
+  test("a #11-style store fed by discarded() refuses a pre-Reload snapshot and accepts a post-Reload one", async () => {
+    // Stand-in for #11: one snapshot per id; writes at or below the recorded high-water are stale.
+    const highWater = new Map<string, number>();
+    const snapshots = new Map<string, { revision: number; text: string }>();
+    const store = {
+      discarded: (id: string, hw: number) => void (highWater.set(id, hw), snapshots.delete(id)),
+      write(id: string, revision: number, text: string): boolean {
+        if (revision <= (highWater.get(id) ?? -1)) return false;
+        snapshots.set(id, { revision, text });
+        return true;
+      },
+    };
+    const ctx = await opened({ external: "reload", recovery: store });
+    const pre = getIdentity(ctx.getState());
+    expect(store.write(pre.id, pre.revision, ctx.text())).toBe(true);
+    ctx.external("/a.md", "theirs");
+    await ctx.c.save();
+    expect(snapshots.has(pre.id)).toBe(false); // deleted on discard
+    // A snapshot of the pre-Reload buffer that was in flight lands late: refused.
+    expect(store.write(pre.id, pre.revision, "Ax")).toBe(false);
+    ctx.type("!");
+    const post = getIdentity(ctx.getState());
+    expect(post.id).toBe(pre.id);
+    expect(store.write(post.id, post.revision, ctx.text())).toBe(true);
+    expect(snapshots.get(pre.id)).toEqual({ revision: post.revision, text: "theirs!" });
+  });
+
+  test("Save As to another path doesn't check, and becomes the new baseline", async () => {
+    const { c, host, files, type, external } = await opened({ savePath: "/b.md" });
+    external("/a.md", "theirs");
+    files["/b.md"] = "old b";
+    expect(await c.saveAs()).toBe(true);
+    expect(host.writeFile).toHaveBeenLastCalledWith("/b.md", "Ax", null);
+    expect(files["/b.md"]).toBe("Ax");
+    expect(files["/a.md"]).toBe("theirs");
+    type("y");
+    expect(await c.save()).toBe(true);
+    expect(files["/b.md"]).toBe("Axy");
+    expect(host.askExternalChange).not.toHaveBeenCalled();
+  });
+
+  test("Save As onto the baseline's own path is checked", async () => {
+    const { c, host, external } = await opened({ savePath: "/a.md" });
+    external("/a.md", "theirs");
+    expect(await c.saveAs()).toBe(false);
+    expect(host.askExternalChange).toHaveBeenCalledExactlyOnceWith("a.md", "changed");
+  });
+
+  test("a new document has no baseline: first save just writes", async () => {
+    const { c, host, files, type } = setup({ files: { "/tmp/new.md": "already there" } });
+    type("x");
+    expect(await c.save()).toBe(true);
+    expect(host.writeFile).toHaveBeenCalledWith("/tmp/new.md", "x", null);
+    expect(files["/tmp/new.md"]).toBe("x");
+  });
+
+  test("New after Open drops the baseline", async () => {
+    const { c, host, type } = await opened({ choice: "discard" });
+    await c.newDocument();
+    type("x");
+    expect(await c.save()).toBe(true);
+    expect(host.writeFile).toHaveBeenLastCalledWith("/tmp/new.md", "x", null);
   });
 });
 
