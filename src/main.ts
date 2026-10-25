@@ -7,6 +7,7 @@ import { message } from "@tauri-apps/plugin-dialog";
 import { DocumentController, type Host, type SaveChoice } from "./controller";
 import { setEditableEffect, toggleModeEffect } from "./editor";
 import { fileHost } from "./host";
+import { quitter } from "./quit";
 
 function makeHost(setTitle: (t: string) => void): Host {
   return {
@@ -75,7 +76,7 @@ async function boot() {
       scheduleTitle,
     );
 
-    const quit = () => controller.closeAndQuit(() => invoke<void>("quit_app"));
+    const quit = quitter(controller.closeAndQuit, invoke);
 
     const actions: Record<string, () => Promise<unknown> | void> = {
       new: () => controller.newDocument(),
@@ -97,6 +98,9 @@ async function boot() {
     // open-path listener first, then take_initial_file (a Finder open in between arrives twice; harmless).
     await listen<string>("menu", (e) => run(e.payload));
     await listen<string>("open-path", (e) => void controller.openPath(e.payload).catch(report));
+    await listen<number>("quit-request", (e) => void quit(e.payload).catch(report));
+    // From here a Dock/logout/AppleScript quit waits for the guard; before, Rust lets it through.
+    await invoke("quit_guard_ready");
     await win.onCloseRequested((e) => {
       e.preventDefault(); // decide asynchronously; quit() exits the app if allowed
       run("quit");

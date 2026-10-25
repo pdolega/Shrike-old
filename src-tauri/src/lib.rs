@@ -1,19 +1,18 @@
 mod files;
 mod grants;
 mod menu;
+mod terminate;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 use tauri::ipc::Invoke;
 use tauri::{Emitter, Manager, RunEvent, Runtime};
 
 use grants::Grants;
+use terminate::{NativeHandle, TerminateGuard};
 
 /// File passed on the command line or via Finder before the frontend was ready.
 struct InitialFile(Mutex<Option<String>>);
-/// Set once the frontend has approved quitting, so ExitRequested lets it through.
-struct Quitting(AtomicBool);
 struct Started(Instant);
 
 #[tauri::command]
@@ -21,10 +20,32 @@ fn take_initial_file(state: tauri::State<InitialFile>) -> Option<String> {
     state.0.lock().unwrap().take()
 }
 
+/// The frontend approved quitting. A waiting Dock/logout/AppleScript terminate request gets its
+/// YES reply (AppKit then terminates); otherwise exit.
 #[tauri::command]
-fn quit_app<R: Runtime>(app: tauri::AppHandle<R>) {
-    app.state::<Quitting>().0.store(true, Ordering::SeqCst);
-    app.exit(0);
+fn quit_app(guard: tauri::State<TerminateGuard>, native: tauri::State<NativeHandle>) {
+    guard.approve(&*native.0);
+}
+
+/// The frontend's quit guard was cancelled or failed: terminate request `request`, if still
+/// waiting, gets NO.
+#[tauri::command]
+fn quit_cancelled(guard: tauri::State<TerminateGuard>, native: tauri::State<NativeHandle>, request: Option<u64>) {
+    guard.cancel(request, &*native.0);
+}
+
+/// The frontend's `quit-request` listener is installed: terminate requests may wait for it.
+#[tauri::command]
+fn quit_guard_ready(guard: tauri::State<TerminateGuard>) {
+    guard.set_ready();
+}
+
+/// Answers `applicationShouldTerminate:` (Dock → Quit, logout, AppleScript quit): the guard
+/// decides, deferring only while the window is open.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn should_terminate<R: Runtime>(app: &tauri::AppHandle<R>) -> terminate::Decision {
+    let has_window = !app.webview_windows().is_empty();
+    app.state::<TerminateGuard>().should_terminate(has_window, &*app.state::<NativeHandle>().0)
 }
 
 /// Prints launch-to-editable time when SHRIKE_TIMING is set (one call at boot; never on keystrokes).
@@ -57,6 +78,8 @@ commands![
     files::pick_save_path,
     take_initial_file,
     quit_app,
+    quit_cancelled,
+    quit_guard_ready,
     mark_ready,
 ];
 
@@ -68,9 +91,16 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(InitialFile(Mutex::new(initial)))
         .manage(grants)
-        .manage(Quitting(AtomicBool::new(false)))
+        .manage(TerminateGuard::default())
         .manage(Started(started))
         .menu(menu::build)
+        .on_page_load(|webview, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Started {
+                if let Some(native) = webview.try_state::<NativeHandle>() {
+                    webview.state::<TerminateGuard>().page_unloaded(&*native.0);
+                }
+            }
+        })
         .on_menu_event(|app, event| {
             let _ = app.emit("menu", event.id().as_ref());
         })
@@ -78,12 +108,19 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Shrike");
 
+    app.manage(NativeHandle(Box::new(terminate::AppNative::new(app.handle().clone()))));
+    #[cfg(target_os = "macos")]
+    {
+        let handle = app.handle().clone();
+        terminate::macos::install(move || should_terminate(&handle));
+    }
+
     app.run(|app, event| match event {
         // Exit request with code None while the window is open: route through the frontend's
-        // unsaved-changes guard, which calls quit_app when it's safe. (Dock → Quit does NOT reach
-        // here on tao 0.37 — no applicationShouldTerminate: — see README Known limitations.)
+        // unsaved-changes guard, which calls quit_app when it's safe. (Dock → Quit, logout and
+        // AppleScript quit don't reach here; they go through terminate::macos.)
         RunEvent::ExitRequested { code: None, api, .. }
-            if !app.state::<Quitting>().0.load(Ordering::SeqCst) && !app.webview_windows().is_empty() =>
+            if !app.state::<TerminateGuard>().approved() && !app.webview_windows().is_empty() =>
         {
             api.prevent_exit();
             let _ = app.emit("menu", "quit");
@@ -132,6 +169,7 @@ pub(crate) mod ipc_test {
 mod tests {
     use super::*;
     use tauri::test::mock_builder;
+    use terminate::tests::Fake;
 
     /// Command names the frontend invokes: every `invoke("name"` / `invoke<T>("name"` in src/*.ts.
     fn frontend_commands() -> Vec<String> {
@@ -174,12 +212,18 @@ mod tests {
         }
     }
 
-    /// Routed through the real table, i.e. not "command … not found". Commands that would open a
-    /// native panel or exit (pick_open_path, quit_app) can't run on the mock runtime; their names
-    /// are covered by the test above, which reads the same list `handlers()` is built from.
+    /// Routed through the real table, i.e. not "command … not found". pick_open_path would open a
+    /// native panel, which can't run on the mock runtime; its name is covered by the test above,
+    /// which reads the same list `handlers()` is built from. Quit commands: see below.
     #[test]
     fn commands_are_routed_through_handlers() {
-        let app = || mock_builder().manage(Grants::default()).manage(InitialFile(Mutex::new(None))).manage(Started(Instant::now()));
+        let app = || {
+            mock_builder()
+                .manage(Grants::default())
+                .manage(InitialFile(Mutex::new(None)))
+                .manage(Started(Instant::now()))
+                .manage(TerminateGuard::default())
+        };
         // Missing arguments fail in argument parsing, after routing and before any I/O or panel.
         for cmd in ["read_file", "write_file", "pick_save_path"] {
             let err = ipc_test::invoke(app(), cmd, serde_json::json!({})).unwrap_err().to_string();
@@ -189,5 +233,62 @@ mod tests {
         assert_eq!(ipc_test::invoke(app(), "mark_ready", serde_json::json!({})).unwrap(), serde_json::Value::Null);
         let err = ipc_test::invoke(app(), "no_such_command", serde_json::json!({})).unwrap_err().to_string();
         assert!(err.contains("not found"), "{err}");
+    }
+
+    /// App with the quit state, a fake native side, and (if `pending`) terminate request 1 waiting.
+    fn quit_app_state(pending: bool) -> (tauri::Builder<tauri::test::MockRuntime>, Fake, TerminateGuard) {
+        let fake = Fake::default();
+        let guard = TerminateGuard::default();
+        guard.set_ready();
+        if pending {
+            assert_eq!(guard.should_terminate(true, &fake), terminate::Decision::Later);
+        }
+        let builder = mock_builder()
+            .manage(guard.clone())
+            .manage(NativeHandle(Box::new(fake.clone())));
+        (builder, fake, guard)
+    }
+
+    #[test]
+    fn quit_commands_answer_the_pending_terminate_request() {
+        // Approved while a request waits: YES reply, no direct exit; later requests terminate now.
+        let (b, fake, guard) = quit_app_state(true);
+        ipc_test::invoke(b, "quit_app", serde_json::json!({})).unwrap();
+        assert_eq!(fake.calls(), ["ask 1", "reply true"]);
+        assert!(guard.approved(), "ExitRequested lets the exit through");
+        assert_eq!(guard.should_terminate(true, &fake), terminate::Decision::Now);
+        // Cancelled: NO reply.
+        let (b, fake, _) = quit_app_state(true);
+        ipc_test::invoke(b, "quit_cancelled", serde_json::json!({ "request": 1 })).unwrap();
+        assert_eq!(fake.calls(), ["ask 1", "reply false"]);
+        // ⌘Q / close button: nothing pending → exit directly.
+        let (b, fake, _) = quit_app_state(false);
+        ipc_test::invoke(b, "quit_app", serde_json::json!({})).unwrap();
+        assert_eq!(fake.calls(), ["exit"]);
+        let (b, fake, _) = quit_app_state(false);
+        ipc_test::invoke(b, "quit_cancelled", serde_json::json!({})).unwrap();
+        assert!(fake.calls().is_empty());
+        // Readiness: before quit_guard_ready requests terminate now; after, they wait for the guard.
+        let (b, fake, guard) = quit_app_state(false);
+        guard.page_unloaded(&fake);
+        assert_eq!(guard.should_terminate(true, &fake), terminate::Decision::Now);
+        ipc_test::invoke(b, "quit_guard_ready", serde_json::json!({})).unwrap();
+        assert_eq!(guard.should_terminate(true, &fake), terminate::Decision::Later);
+    }
+
+    #[test]
+    fn terminate_hook_defers_with_a_window_and_terminates_now_without() {
+        let app = mock_builder()
+            .manage(TerminateGuard::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        app.manage(NativeHandle(Box::new(terminate::AppNative::new(app.handle().clone()))));
+        app.state::<TerminateGuard>().set_ready();
+        let emitted = terminate::tests::record(&app, "quit-request");
+        assert_eq!(should_terminate(app.handle()), terminate::Decision::Now, "no window");
+        assert!(emitted.lock().unwrap().is_empty());
+        tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+        assert_eq!(should_terminate(app.handle()), terminate::Decision::Later, "window open");
+        assert_eq!(*emitted.lock().unwrap(), ["1"]);
     }
 }

@@ -87,9 +87,11 @@ export class DocumentController {
   saveAs = () => this.exclusive(() => this.doSaveAs(), false);
   confirmDiscard = () => this.exclusive(() => this.doConfirmDiscard(), false);
 
-  /** Guard, then freeze the editor and call `exit`. If `exit` fails, unfreeze and rethrow. */
+  /** Guard, then freeze the editor and call `exit`. If `exit` fails, unfreeze and rethrow.
+   *  Resolves true once quitting is approved (exit called, or already called), false if the guard
+   *  was cancelled or the save failed. */
   closeAndQuit = (exit: () => Promise<void>) => this.exclusive(async () => {
-    if (!(await this.doConfirmDiscard())) return;
+    if (!(await this.doConfirmDiscard())) return false;
     this.closing = true;
     this.editor.setEditable(false);
     try {
@@ -99,7 +101,8 @@ export class DocumentController {
       this.editor.setEditable(true);
       throw e;
     }
-  }, undefined);
+    return true;
+  }, true);
 
   private load(text: string, format: FileFormat, path: string | null): void {
     const mode = getMode(this.editor.getState());
