@@ -26,6 +26,9 @@ rmcp = { version = "=3.5.1", default-features = false, features = ["server", "tr
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "sync", "time"] }
 tokio-util = "0.7"
 async-trait = "0.1"
+# AI provider (#12): HTTPS from Rust only. Already in the lockfile (via jsonschema): rustls with
+# aws-lc-rs and the platform verifier (macOS trust store); no system proxy.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -34,6 +37,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 block2 = "0.6"
 # Already in the graph via tao; CF types for the Security.framework calls (mcp/identity.rs).
 core-foundation = "0.10"
+# Already in the graph via rustls-platform-verifier; the API key's Keychain item (ai/keystore.rs).
+security-framework = "3"
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }

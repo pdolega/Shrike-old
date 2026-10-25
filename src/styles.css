@@ -57,3 +57,13 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 /* Agent edits (#9): marked until saved or undone. */
 .cm-agent-edit { background: var(--agent-edit); border-radius: 2px; }
 .cm-agent-del { color: var(--agent-del); font-size: 0.8em; padding: 0 1px; }
+
+/* AI API key sheet (#12) */
+dialog.ai-key { border: 1px solid var(--muted); border-radius: 10px; background: var(--bg); color: var(--fg); width: 26rem; max-width: calc(100vw - 32px); padding: 18px 20px; font: 13px -apple-system, system-ui, sans-serif; }
+dialog.ai-key::backdrop { background: rgba(0, 0, 0, 0.25); }
+dialog.ai-key h2 { font-size: 14px; margin: 0 0 6px; }
+dialog.ai-key input { box-sizing: border-box; width: 100%; padding: 6px 8px; font: 13px var(--font-editor); background: var(--bg); color: var(--fg); border: 1px solid var(--muted); border-radius: 5px; }
+dialog.ai-key .ai-key-status, dialog.ai-key .ai-key-note { color: var(--muted); margin: 0 0 10px; }
+dialog.ai-key .ai-key-error { color: #c0392b; min-height: 1em; margin: 6px 0; }
+dialog.ai-key .ai-key-buttons { display: flex; gap: 8px; }
+dialog.ai-key .ai-key-buttons span { flex: 1; }

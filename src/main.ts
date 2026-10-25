@@ -9,6 +9,8 @@ import { DocumentController, type ExternalChoice, type Host, type SaveChoice, ty
 import { setEditableEffect, toggleModeEffect } from "./editor";
 import { nextAgentChange, previousAgentChange } from "./agentMarks";
 import { installMcp } from "./mcp";
+import { aiKeys } from "./ai";
+import { showKeyDialog } from "./aiKeyDialog";
 import { fileHost, imageHost, recoveryStore } from "./host";
 import { imageCache, setImageHost } from "./images";
 import { quitter } from "./quit";
@@ -122,6 +124,20 @@ async function boot() {
     void controller.recover().catch(report);
 
     const quit = quitter(controller.closeAndQuit, invoke);
+    // AI (#12): only the key sheet for now; #14/#15 create an AiClient (src/ai.ts) bound to
+    // getIdentity(ev.state).
+    const keys = aiKeys(invoke);
+    let keySheetOpen = false;
+    const keySheet = async () => {
+      if (keySheetOpen) return;
+      keySheetOpen = true;
+      try {
+        await showKeyDialog(keys);
+      } finally {
+        keySheetOpen = false;
+        ev.focus();
+      }
+    };
 
     const actions: Record<string, () => Promise<unknown> | void> = {
       new: () => controller.newDocument(),
@@ -133,6 +149,7 @@ async function boot() {
       toggle_view: () => ev.dispatch({ effects: toggleModeEffect(ev.state) }),
       next_agent_change: () => void nextAgentChange(ev),
       prev_agent_change: () => void previousAgentChange(ev),
+      ai_key: keySheet,
     };
     const run = (id: string) => {
       try {
