@@ -9,6 +9,7 @@ import { Autosave } from "./autosave";
 import { DocumentController, type ExternalChoice, type Host, type SaveChoice, type Snapshot } from "./controller";
 import { setEditableEffect, toggleModeEffect } from "./editor";
 import { nextAgentChange, previousAgentChange } from "./agentMarks";
+import { toggleDim } from "./dim";
 import { installMcp } from "./mcp";
 import { AiClient, aiKeys } from "./ai";
 import { Alternatives } from "./alternatives";
@@ -37,6 +38,7 @@ function makeHost(setTitle: (t: string) => void, revealed: Promise<void>): Host 
       return r === "overwrite" || r === "reload" ? r : "cancel";
     },
     showError: async (title, msg) => void (await message(msg, { title, kind: "error" })),
+    showNotice: async (title, msg) => void (await message(msg, { title, kind: "info" })),
     setTitle,
     // Shown by Rust (recovery.rs), failing closed: only an explicit Recover restores.
     takeRecovery: async () => {
@@ -163,6 +165,7 @@ async function boot() {
       ai_key: keySheet,
       alternatives: () => alternatives.start(),
       inline_assist: () => inlineAssist.start(),
+      dim: () => void toggleDim(ev, notifier("Dim")),
     };
     const run = (id: string) => {
       try {

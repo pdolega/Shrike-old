@@ -22,7 +22,7 @@ export type Entries = readonly SidecarEntry[];
 export type SidecarRead =
   | { status: "none" }
   | { status: "loaded"; entries: unknown }
-  | { status: "stale" }
+  | { status: "stale"; entries: unknown }
   | { status: "unreadable"; reason: string }
   | { status: "newer"; version: number };
 
@@ -146,13 +146,56 @@ export function parseEntries(raw: unknown, docLength: number): Entries {
   return [...byId.values()];
 }
 
-/** Entries to install from what was read beside the file: only a `loaded` sidecar has any. */
-export function entriesFromDisk(read: SidecarRead | undefined, docLength: number): Entries {
-  if (!read || read.status === "none") return [];
-  if (read.status === "loaded") return parseEntries(read.entries, docLength);
-  // Kept on disk (unreadable/newer are never overwritten; stale is replaced on the next save).
-  console.warn("Shrike: sidecar not loaded", read);
-  return [];
+/** A kind whose entries find their place again by content (#16 dim): `restore` gets that kind's
+ *  entries (version `v`) as read, offsets unchecked, and returns those it placed in `text` (valid
+ *  ranges) and those it dropped. */
+export interface Restorer {
+  readonly kind: string;
+  readonly v: number;
+  restore(entries: readonly SidecarEntry[], text: string): { kept: SidecarEntry[]; dropped: SidecarEntry[] };
+}
+
+/** Entries to install from what was read beside the file `text`, and how many each restorer
+ *  dropped (by kind). `loaded`: restorer kinds are restored (placed by their content), the rest
+ *  kept as read. `stale` (the markdown changed elsewhere): only restorer kinds come back; every
+ *  other entry is dropped, its offsets no longer meaning anything. Unreadable/newer: none. */
+export function entriesFromDisk(
+  read: SidecarRead | undefined,
+  text: string,
+  restorers: readonly Restorer[] = [],
+): { entries: Entries; dropped: Record<string, SidecarEntry[]> } {
+  const dropped: Record<string, SidecarEntry[]> = {};
+  if (!read || read.status === "none") return { entries: [], dropped };
+  if (read.status !== "loaded" && read.status !== "stale") {
+    // Kept on disk: unreadable/newer are never overwritten.
+    console.warn("Shrike: sidecar not loaded", read);
+    return { entries: [], dropped };
+  }
+  // One pass: each entry to its restorer, or to the rest. No spreads: up to 8 MiB of entries.
+  const byRestorer = new Map<Restorer, SidecarEntry[]>();
+  const others: SidecarEntry[] = [];
+  for (const e of parseEntries(read.entries, Number.MAX_SAFE_INTEGER)) { // ranges checked below
+    const r = restorers.find((x) => x.kind === e.kind && x.v === e.v);
+    if (!r) others.push(e);
+    else if (byRestorer.has(r)) byRestorer.get(r)!.push(e);
+    else byRestorer.set(r, [e]);
+  }
+  const entries: SidecarEntry[] = [];
+  for (const r of restorers) {
+    const mine = byRestorer.get(r);
+    if (!mine) continue;
+    const { kept, dropped: gone } = r.restore(mine, text);
+    for (const e of kept) if (validEntry(e, text.length)) entries.push(e);
+    if (gone.length) dropped[r.kind] = dropped[r.kind]?.concat(gone) ?? gone;
+  }
+  if (read.status === "stale") {
+    if (others.length) console.warn("Shrike: dropped sidecar entries written for other text", others);
+  } else
+    for (const e of others) {
+      if (validEntry(e, text.length)) entries.push(e);
+      else console.warn("Shrike: dropped an invalid sidecar entry", e);
+    }
+  return { entries, dropped };
 }
 
 
@@ -162,9 +205,10 @@ function nextEntryId(): string {
   return `${Date.now().toString(36)}-${(++lastId).toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-/** Each API call is its own undo step. */
-const step = (view: ViewTarget, effect: StateEffect<unknown>) =>
-  view.dispatch({ effects: effect, annotations: isolateHistory.of("full"), userEvent: "sidecar", scrollIntoView: false });
+/** Each API call is its own undo step: `effects` (several for a kind's compound change, #16 dim
+ *  toggle) in one transaction. */
+export const commitEntries = (view: ViewTarget, effects: StateEffect<unknown> | readonly StateEffect<unknown>[]) =>
+  view.dispatch({ effects, annotations: isolateHistory.of("full"), userEvent: "sidecar", scrollIntoView: false });
 
 /** A new entry under a fresh id, as the effect that adds it (to bundle with a text change), for
  *  a document of `docLength` (after that change); null if it isn't valid (empty kind, non-integer
@@ -181,7 +225,7 @@ export function newEntryEffect(entry: Omit<SidecarEntry, "id">, docLength: numbe
 export function addEntry(view: ViewTarget, entry: Omit<SidecarEntry, "id">): string | null {
   const added = newEntryEffect(entry, view.state.doc.length);
   if (!added) return null;
-  step(view, added.effect);
+  commitEntries(view, added.effect);
   return added.id;
 }
 
@@ -191,13 +235,13 @@ export function updateEntry(view: ViewTarget, id: string, patch: Partial<Omit<Si
   if (!cur) return false;
   const next = { ...cur, ...patch, id, data: (patch.data === undefined ? cur.data : patch.data) ?? null };
   if (!validEntry(next, view.state.doc.length)) return false;
-  step(view, setEntryEffect.of({ id, entry: next }));
+  commitEntries(view, setEntryEffect.of({ id, entry: next }));
   return true;
 }
 
 /** Remove an entry; false if there is none. */
 export function removeEntry(view: ViewTarget, id: string): boolean {
   if (!getEntry(view.state, id)) return false;
-  step(view, setEntryEffect.of({ id, entry: null }));
+  commitEntries(view, setEntryEffect.of({ id, entry: null }));
   return true;
 }

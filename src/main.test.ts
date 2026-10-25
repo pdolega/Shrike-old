@@ -31,6 +31,8 @@ const probe = vi.hoisted(() => ({
   imagesReplaced: vi.fn(() => void probe.log.push("images documentReplaced")),
   imageHost: undefined as unknown,
   message: vi.fn(async () => {}),
+  /** toggleDim's arguments (#16). */
+  dimArgs: undefined as unknown[] | undefined,
   /** Paths whose (fake) open fails after its delay, as an unreadable file does (#20). */
   openFails: new Set<string>(),
 }));
@@ -55,6 +57,9 @@ vi.mock("./editor", () => ({ setEditableEffect: { of: vi.fn() }, toggleModeEffec
 vi.mock("./agentMarks", () => ({
   nextAgentChange: vi.fn(() => (probe.log.push("next agent change"), true)),
   previousAgentChange: vi.fn(() => (probe.log.push("previous agent change"), true)),
+}));
+vi.mock("./dim", () => ({
+  toggleDim: vi.fn((...args: unknown[]) => ((probe.dimArgs = args), true)),
 }));
 vi.mock("./bridge", () => ({ getIdentity: vi.fn(() => ({ id: "d", revision: 0 })) }));
 vi.mock("./images", () => ({
@@ -279,6 +284,16 @@ test("MCP: installMcp failing → no mcp_ready, boot still completes", async () 
   expect(probe.log).toContain("installMcp");
   expect(probe.invoke).not.toHaveBeenCalledWith("mcp_ready");
   expect(probe.log).toContain("show");
+});
+
+test("menu: Dim toggles on the view, notices in an info sheet; the host's notice is an info sheet (#16)", async () => {
+  probe.listeners.menu({ payload: "dim" });
+  const [view, notify] = probe.dimArgs as [unknown, (m: string) => void];
+  expect(view).toBeDefined();
+  notify("Select some text to dim.");
+  expect(probe.message).toHaveBeenLastCalledWith("Select some text to dim.", { title: "Dim", kind: "info" });
+  await probe.host!.showNotice!("Dim", "1 dimmed passage was removed");
+  expect(probe.message).toHaveBeenLastCalledWith("1 dimmed passage was removed", { title: "Dim", kind: "info" });
 });
 
 test("#18: the image host is installed and forwards to load_image / pick_image_folder", async () => {

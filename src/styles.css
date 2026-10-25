@@ -14,6 +14,7 @@
   --ia-ins-bg: rgba(47, 122, 59, 0.12);
   --ia-target: rgba(59, 110, 168, 0.18);
   --ia-panel: #ffffff;
+  --dim-opacity: 0.42;
   color-scheme: light dark;
 }
 @media (prefers-color-scheme: dark) {
@@ -32,6 +33,7 @@
     --ia-ins-bg: rgba(143, 209, 154, 0.14);
     --ia-target: rgba(141, 180, 226, 0.22);
     --ia-panel: #1d2338;
+    --dim-opacity: 0.5;
   }
 }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
@@ -102,3 +104,6 @@ dialog.ai-key .ai-key-status, dialog.ai-key .ai-key-note { color: var(--muted); 
 dialog.ai-key .ai-key-error { color: #c0392b; min-height: 1em; margin: 6px 0; }
 dialog.ai-key .ai-key-buttons { display: flex; gap: 8px; }
 dialog.ai-key .ai-key-buttons span { flex: 1; }
+
+/* Dim (#16): tentative passages, faded in both views. */
+.cm-dim { opacity: var(--dim-opacity); }

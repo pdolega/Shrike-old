@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { Text } from "@codemirror/state";
-import { AMBIGUOUS, countOccurrences, insertedRanges, jsonBytes, normalizeEol, prefixUnits, readWindow, resolveEdits, stringBytes } from "./agentEdits";
+import { AMBIGUOUS, countOccurrences, occurrences, insertedRanges, jsonBytes, normalizeEol, prefixUnits, readWindow, resolveEdits, stringBytes } from "./agentEdits";
 
 const doc = (s: string) => Text.of(s.split("\n"));
 
@@ -155,5 +155,19 @@ describe("readWindow", () => {
     expect(prefixUnits("ab😀", 3)).toBe("ab");
     expect(prefixUnits("ab😀", 4)).toBe("ab😀");
     expect(prefixUnits("abc", 2)).toBe("ab");
+  });
+});
+
+describe("round 3 (R3-02): occurrences / countOccurrences boundaries", () => {
+  test("an empty needle occurs at every offset including the end; edits on it follow", () => {
+    expect([...occurrences("", "")]).toEqual([0]);
+    expect([...occurrences("a", "")]).toEqual([0, 1]);
+    expect(resolveEdits(Text.of([""]), [{ oldText: "", newText: "x" }])).toEqual([{ from: 0, to: 0, insert: "x" }]);
+    expect(resolveEdits(Text.of(["a"]), [{ oldText: "", newText: "x" }])).toMatchObject({ code: "ambiguous_match" });
+  });
+
+  test("a zero limit counts nothing", () => {
+    expect(countOccurrences("a", "a", 0)).toEqual({ count: 0, first: -1 });
+    expect(countOccurrences("a", "", 0)).toEqual({ count: 0, first: -1 });
   });
 });

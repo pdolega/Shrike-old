@@ -16,7 +16,7 @@ AI-oriented markdown editor for Mac. POC stage.
 
 ## Shortcuts
 
-⌘N new · ⌘O open · ⌘S save · ⇧⌘S save as · ⌘/ toggle rendered/source · ⌘W close · ⌘Q quit · ⌥⌘] / ⌥⌘[ next / previous agent change · ⌥⌘A alternatives for the selection (Tab / ⇧Tab cycle, Enter keep, Esc cancel) · ⌘K inline assist on the selection (rewrite, shorten, tone, continue or your own instruction; Enter keep, Esc discard)
+⌘N new · ⌘O open · ⌘S save · ⇧⌘S save as · ⌘/ toggle rendered/source · ⌘W close · ⌘Q quit · ⌥⌘] / ⌥⌘[ next / previous agent change · ⌥⌘A alternatives for the selection (Tab / ⇧Tab cycle, Enter keep, Esc cancel) · ⌘K inline assist on the selection (rewrite, shorten, tone, continue or your own instruction; Enter keep, Esc discard) · ⇧⌘D dim / undim the selection (marks it tentative)
 
 ## MCP (agents)
 
@@ -75,6 +75,7 @@ Manual client checks (Claude Code, Cursor, Claude Desktop): [docs/mcp-manual-mat
 
 ## Notes
 
+- Dim (⇧⌘D) is local: dimmed ranges and the text they cover are kept in the hidden `.<name>.shrike.json` beside the file. Reopened after an edit elsewhere, a dim moves to the nearest copy of its text, and is dropped (with a notice) only if that text is gone. A copy of the dimmed text stays in that hidden file until the next save after the passage is gone — the notice doesn't remove it, and closing without saving leaves it there (so it can be committed or synced with the folder).
 - Inline assist (⌘K) sends the selected text and your instruction to Anthropic with your key; it stores nothing beside the file.
 - Alternatives (⌥⌘A) sends the selected text to Anthropic with your key. Keeping an alternative stores the text it replaced and the two options you didn't keep in a hidden `.<name>.shrike.json` beside the file (with other editor state); it travels with the folder (git, sync, zip). Deleting that file while the document is closed drops it (and any other editor state kept there).
 

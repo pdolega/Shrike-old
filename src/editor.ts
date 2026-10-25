@@ -9,6 +9,7 @@ import { documentPath, imagePreview } from "./images";
 import { documentIdentity, getGeneration, type Persisted } from "./bridge";
 import { agentMarksExtension } from "./agentMarks";
 import { sidecarExtension, type Entries } from "./sidecar";
+import { dimExtension } from "./dim";
 import { aiSessionExtension } from "./aiSession";
 import { hugeParagraph } from "./hugeParagraph";
 
@@ -64,6 +65,7 @@ export function createEditorState(
       history(),
       agentMarksExtension, // after history(): its undo/redo inverts the marks too
       sidecarExtension(sidecar), // likewise for the #13 entries
+      dimExtension, // #16: dims faded in both view modes
       documentPath(path), // #18: outside the mode compartment, so ⌘/ keeps it
       aiSessionExtension, // #14 / #15 AI session (its keys take precedence while one is active)
       keymap.of(editorKeymap),

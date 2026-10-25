@@ -2,24 +2,12 @@ import { RangeSet, RangeValue, type ChangeSet, StateEffect, StateField, type Edi
 import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from "@codemirror/view";
 import { syntaxTree } from "@codemirror/language";
 import { isActive, revealedRanges } from "./livePreview";
+import { union } from "./dim";
 
 /** Images in the rendered view (#18, docs/specs/2026-10-19-tables-images-design.md). Every
  *  `![alt](src)` of the document is in a state field; off the active line a loaded one is replaced
  *  by an `<img>` (a `blob:` URL of bytes Rust read after its #6 folder check); anything else keeps
  *  its markdown, followed by a placeholder saying why. Source view has none of this. */
-
-type Span = { from: number; to: number };
-
-/** Spans sorted and merged, also those that only meet (`a.to === b.from`). */
-function union(spans: readonly Span[]): Span[] {
-  const out: Span[] = [];
-  for (const s of [...spans].sort((a, b) => a.from - b.from || a.to - b.to)) {
-    const last = out[out.length - 1];
-    if (last && s.from <= last.to) last.to = Math.max(last.to, s.to);
-    else out.push({ from: s.from, to: s.to });
-  }
-  return out;
-}
 
 const CODES = ["untitled", "remote", "denied", "missing", "unsupported", "too_large", "failed"] as const;
 export type ImageCode = (typeof CODES)[number];
