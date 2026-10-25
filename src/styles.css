@@ -7,6 +7,7 @@
   --code-bg: rgba(0, 0, 0, 0.05);
   --agent-edit: rgba(214, 160, 30, 0.22);
   --agent-del: #b5761a;
+  --alt-preview: rgba(59, 110, 168, 0.12);
   color-scheme: light dark;
 }
 @media (prefers-color-scheme: dark) {
@@ -18,6 +19,7 @@
     --code-bg: rgba(255, 255, 255, 0.06);
     --agent-edit: rgba(240, 190, 70, 0.2);
     --agent-del: #e0a94c;
+    --alt-preview: rgba(141, 180, 226, 0.16);
   }
 }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
@@ -57,6 +59,13 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 /* Agent edits (#9): marked until saved or undone. */
 .cm-agent-edit { background: var(--agent-edit); border-radius: 2px; }
 .cm-agent-del { color: var(--agent-del); font-size: 0.8em; padding: 0 1px; }
+
+/* Alternatives (#14): a pending request, and an alternative previewed in place. */
+.cm-alt-thinking { background: var(--code-bg); border-radius: 2px; animation: cm-alt-pulse 1.4s ease-in-out infinite; }
+@keyframes cm-alt-pulse { 50% { opacity: 0.55; } }
+.cm-alt-preview { white-space: pre-wrap; background: var(--alt-preview); border-radius: 2px; }
+.cm-alt-original { outline: 1px dashed var(--muted); border-radius: 2px; }
+.cm-alt-count { color: var(--muted); font-size: 0.7em; margin-left: 4px; vertical-align: super; user-select: none; }
 
 /* AI API key sheet (#12) */
 dialog.ai-key { border: 1px solid var(--muted); border-radius: 10px; background: var(--bg); color: var(--fg); width: 26rem; max-width: calc(100vw - 32px); padding: 18px 20px; font: 13px -apple-system, system-ui, sans-serif; }

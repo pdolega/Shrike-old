@@ -30,9 +30,10 @@ export type AiError = { code: AiErrorCode; message: string; retryable: boolean; 
 export const MAX_MAX_TOKENS = 16_000;
 export const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
 const utf8 = new TextEncoder();
-// A lone surrogate can't cross IPC as JSON text (as in bridge.ts: matches only unpaired halves).
-// Not imported from bridge.ts: that would load CodeMirror wherever this module loads.
-const LONE_SURROGATE = /\p{Cs}/u;
+// A lone surrogate can't cross IPC as JSON text. With `u`, a well-formed pair is one code point,
+// so this matches only unpaired halves (String.isWellFormed is ES2024; the build targets ES2022 /
+// Safari 16). Defined here, not in bridge.ts: this module must not load CodeMirror.
+export const LONE_SURROGATE = /\p{Cs}/u;
 
 export interface AiMessage {
   role: "user" | "assistant";

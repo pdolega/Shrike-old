@@ -487,3 +487,14 @@ describe("history and dirty", () => {
     expect(c.isDirty()).toBe(false);
   });
 });
+
+test("round 4 (R4-04): an explicit post-edit selection keeps both endpoints, forwards and backwards", () => {
+  for (const selection of [{ anchor: 4, head: 14 }, { anchor: 14, head: 4 }]) {
+    let state = createEditorState("one two three", "source");
+    const target: EditTarget = { get state() { return state; }, dispatch: (spec) => void (state = state.update(spec).state), isBusy: () => false };
+    const { id, revision } = getIdentity(state);
+    expect(applyChanges(target, id, revision, [{ from: 4, to: 7, insert: "twenty-two" }], [], { selection })).toEqual({ ok: true, revision: 1 });
+    expect(state.selection.main).toMatchObject(selection);
+    expect(state.sliceDoc(state.selection.main.from, state.selection.main.to)).toBe("twenty-two");
+  }
+});

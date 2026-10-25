@@ -99,7 +99,8 @@ entries fails with "file name is too long to keep editor state beside it" (stays
   revision does not move.
 - API (`src/sidecar.ts`): `addEntry`, `updateEntry`, `removeEntry` (each its own undo step; they
   refuse what a load would drop — one validity rule: id, non-empty kind, integer v, range), plus
-  `setEntryEffect` to bundle with a text change, `getEntries`, `getEntry`.
+  `newEntryEffect` (a new entry, same rule, as an effect) and `setEntryEffect` to bundle with a
+  text change (#14 `applyRewrite`), `getEntries`, `getEntry`.
 
 ## Dirty
 
