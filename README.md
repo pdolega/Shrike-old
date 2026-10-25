@@ -16,7 +16,7 @@ AI-oriented markdown editor for Mac. POC stage.
 
 ## Shortcuts
 
-⌘N new · ⌘O open · ⌘S save · ⇧⌘S save as · ⌘/ toggle rendered/source · ⌘W close · ⌘Q quit · ⌥⌘] / ⌥⌘[ next / previous agent change
+⌘N new · ⌘O open · ⌘S save · ⇧⌘S save as · ⌘/ toggle rendered/source · ⌘W close · ⌘Q quit · ⌥⌘] / ⌥⌘[ next / previous agent change · ⌥⌘A alternatives for the selection (Tab / ⇧Tab cycle, Enter keep, Esc cancel)
 
 ## MCP (agents)
 
@@ -74,6 +74,8 @@ this machine's toolchain); `shrike --mcp` answers `initialize` and exits on EOF 
 Manual client checks (Claude Code, Cursor, Claude Desktop): [docs/mcp-manual-matrix.md](docs/mcp-manual-matrix.md).
 
 ## Notes
+
+- Alternatives (⌥⌘A) sends the selected text to Anthropic with your key. Keeping an alternative stores the text it replaced and the two options you didn't keep in a hidden `.<name>.shrike.json` beside the file (with other editor state); it travels with the folder (git, sync, zip). Deleting that file while the document is closed drops it (and any other editor state kept there).
 
 - Files with mixed line endings are normalized to their dominant ending on save.
 - Crash recovery: while a document has unsaved changes, a snapshot is written at least every 2 s (typing included) to `~/Library/Application Support/dev.shrike.app/recovery/` (never next to your file). After a crash or forced quit, the next launch offers to recover it; recovered text stays unsaved until you save or discard it, and saving still checks whether the file changed on disk meanwhile. Recovery is not autosave: your file is only written when you save. Agent-edit highlights are not restored.

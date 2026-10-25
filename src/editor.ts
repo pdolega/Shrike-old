@@ -9,6 +9,7 @@ import { documentPath, imagePreview } from "./images";
 import { documentIdentity, getGeneration, type Persisted } from "./bridge";
 import { agentMarksExtension } from "./agentMarks";
 import { sidecarExtension, type Entries } from "./sidecar";
+import { alternativesExtension } from "./alternatives";
 import { hugeParagraph } from "./hugeParagraph";
 
 export type ViewMode = "rendered" | "source";
@@ -64,6 +65,7 @@ export function createEditorState(
       agentMarksExtension, // after history(): its undo/redo inverts the marks too
       sidecarExtension(sidecar), // likewise for the #13 entries
       documentPath(path), // #18: outside the mode compartment, so ⌘/ keeps it
+      alternativesExtension, // #14 preview session (its keys take precedence while one is active)
       keymap.of(editorKeymap),
       EditorView.lineWrapping,
       markdown({ base: markdownLanguage, extensions: hugeParagraph() }), // #19: outside the compartment, so both views

@@ -38,6 +38,8 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .separator()
         .item(&item(app, "next_agent_change", "Next Agent Change", "CmdOrCtrl+Alt+]")?)
         .item(&item(app, "prev_agent_change", "Previous Agent Change", "CmdOrCtrl+Alt+[")?)
+        .separator()
+        .item(&item(app, "alternatives", "Alternatives…", "CmdOrCtrl+Alt+A")?)
         .build()?;
     let view = SubmenuBuilder::new(app, "View")
         .item(&item(app, "toggle_view", "Toggle Source View", "CmdOrCtrl+/")?)
@@ -79,6 +81,15 @@ mod tests {
             .collect();
         keys.sort();
         keys
+    }
+
+    /// Round 4 (R4-06): the documented shortcuts keep their accelerators (README, alternatives spec).
+    #[test]
+    fn documented_accelerators() {
+        let src = include_str!("menu.rs");
+        let src = &src[src.find("pub fn build").unwrap()..src.find("#[cfg(test)]").unwrap()];
+        let call = r#"item(app, "alternatives", "Alternatives…", "CmdOrCtrl+Alt+A")"#;
+        assert!(src.contains(call), "{call} not in menu::build");
     }
 
     /// Codex R4-06: every menu item's id has a frontend action and every action a menu item, so a

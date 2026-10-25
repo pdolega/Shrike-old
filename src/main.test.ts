@@ -17,6 +17,10 @@ const probe = vi.hoisted(() => ({
   args: [] as unknown[],
   mcpDeps: undefined as unknown,
   mcpFails: false,
+  /** What main.ts passed to `new Alternatives`. */
+  altDeps: undefined as unknown,
+  altStart: vi.fn(async () => {}),
+  altReplaced: vi.fn(() => void probe.log.push("documentReplaced")),
   viewSetState: vi.fn(() => void probe.log.push("setState")),
   /** #18: the image cache's documentReplaced, and the host main.ts installed. */
   imagesReplaced: vi.fn(() => void probe.log.push("images documentReplaced")),
@@ -47,9 +51,17 @@ vi.mock("./agentMarks", () => ({
   nextAgentChange: vi.fn(() => (probe.log.push("next agent change"), true)),
   previousAgentChange: vi.fn(() => (probe.log.push("previous agent change"), true)),
 }));
+vi.mock("./bridge", () => ({ getIdentity: vi.fn(() => ({ id: "d", revision: 0 })) }));
 vi.mock("./images", () => ({
   imageCache: { documentReplaced: probe.imagesReplaced },
   setImageHost: vi.fn((h: unknown) => void (probe.imageHost = h)),
+}));
+vi.mock("./alternatives", () => ({
+  Alternatives: class {
+    start = probe.altStart;
+    documentReplaced = probe.altReplaced;
+    constructor(deps: unknown) { probe.altDeps = deps; }
+  },
 }));
 vi.mock("./mcp", () => ({
   installMcp: vi.fn(async (deps: unknown) => {
@@ -65,6 +77,7 @@ vi.mock("./controller", () => ({
     recover = probe.recover;
     persisted = () => ({ id: "d", revision: 0, generation: 0 });
     isDirty = () => false;
+    isBusy = () => true;
     // A slow launch-file open (round 1, L4).
     openPath = vi.fn(async (p: string) => {
       probe.log.push(`openPath ${p}`);
@@ -211,12 +224,25 @@ test("menu: next/previous agent change", () => {
   expect(probe.log.slice(-2)).toEqual(["next agent change", "previous agent change"]);
 });
 
-test("the editor adapter's setState revokes the old document's images first, then installs the state", () => {
+test("menu: Alternatives… starts a session; its deps check the key through Rust, the controller's busy state, and show an info sheet", async () => {
+  probe.listeners.menu({ payload: "alternatives" });
+  expect(probe.altStart).toHaveBeenCalledOnce();
+  const deps = probe.altDeps as { target: { isBusy(): boolean }; hasKey(): Promise<boolean>; notify(m: string): void; client: { request: unknown; cancel: unknown } };
+  expect(deps.target.isBusy()).toBe(true);
+  expect(typeof deps.client.request).toBe("function");
+  probe.invoke.mockResolvedValueOnce(true);
+  await expect(deps.hasKey()).resolves.toBe(true);
+  expect(probe.invoke).toHaveBeenLastCalledWith("ai_key_status");
+  deps.notify("Select the text to rewrite first.");
+  expect(probe.message).toHaveBeenLastCalledWith("Select the text to rewrite first.", { title: "Alternatives", kind: "info" });
+});
+
+test("the editor adapter's setState cancels a pending alternatives request first, then installs the state", () => {
   const editor = probe.args[0] as { setState(s: unknown): void };
   probe.log.length = 0;
   const s = {};
   editor.setState(s);
-  expect(probe.log).toEqual(["images documentReplaced", "setState"]);
+  expect(probe.log).toEqual(["documentReplaced", "images documentReplaced", "setState"]);
   expect(probe.viewSetState).toHaveBeenLastCalledWith(s);
 });
 

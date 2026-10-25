@@ -9,7 +9,9 @@ import { DocumentController, type ExternalChoice, type Host, type SaveChoice, ty
 import { setEditableEffect, toggleModeEffect } from "./editor";
 import { nextAgentChange, previousAgentChange } from "./agentMarks";
 import { installMcp } from "./mcp";
-import { aiKeys } from "./ai";
+import { AiClient, aiKeys } from "./ai";
+import { Alternatives } from "./alternatives";
+import { getIdentity } from "./bridge";
 import { showKeyDialog } from "./aiKeyDialog";
 import { fileHost, imageHost, recoveryStore } from "./host";
 import { imageCache, setImageHost } from "./images";
@@ -99,14 +101,26 @@ async function boot() {
       titleTimer = setTimeout(() => controller.refreshTitle(), 150);
     };
 
+    // AI (#12): the key sheet, and requests bound to the open document's identity. Before the
+    // controller: it installs editor states through `alternatives.documentReplaced`.
+    const keys = aiKeys(invoke);
+    const ai = new AiClient(() => getIdentity(ev.state), invoke);
+    const alternatives = new Alternatives({
+      target: { get state() { return ev.state; }, dispatch: (s) => ev.dispatch(s), isBusy: () => controller.isBusy() },
+      client: ai,
+      hasKey: keys.isSet,
+      notify: (m) => void message(m, { title: "Alternatives", kind: "info" }).catch((e) => console.error("message failed", e)),
+    });
+
     setImageHost(imageHost(invoke));
     const store = recoveryStore(invoke);
     const controller = new DocumentController(
       host,
       {
         getState: () => ev.state,
-        // A new document state: its images' blob URLs are revoked (#18: the cache is per document session).
-        setState: (s) => (imageCache.documentReplaced(), ev.setState(s)),
+        // A new document state: a pending alternatives request for the old one is cancelled.
+        // Its images' blob URLs are revoked (#18: the cache is per document session).
+        setState: (s) => (alternatives.documentReplaced(), imageCache.documentReplaced(), ev.setState(s)),
         dispatch: (spec) => ev.dispatch(spec),
         setEditable: (on) => ev.dispatch({ effects: setEditableEffect(on) }),
       },
@@ -124,9 +138,6 @@ async function boot() {
     void controller.recover().catch(report);
 
     const quit = quitter(controller.closeAndQuit, invoke);
-    // AI (#12): only the key sheet for now; #14/#15 create an AiClient (src/ai.ts) bound to
-    // getIdentity(ev.state).
-    const keys = aiKeys(invoke);
     let keySheetOpen = false;
     const keySheet = async () => {
       if (keySheetOpen) return;
@@ -150,6 +161,7 @@ async function boot() {
       next_agent_change: () => void nextAgentChange(ev),
       prev_agent_change: () => void previousAgentChange(ev),
       ai_key: keySheet,
+      alternatives: () => alternatives.start(),
     };
     const run = (id: string) => {
       try {

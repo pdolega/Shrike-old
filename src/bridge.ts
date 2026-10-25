@@ -1,6 +1,7 @@
 import { ChangeSet, StateEffect, StateField, codePointAt, codePointSize, type EditorState, type TransactionSpec } from "@codemirror/state";
 import { isolateHistory } from "@codemirror/commands";
 import { BOM } from "./doc";
+import { LONE_SURROGATE } from "./ai";
 
 /** `id` is minted on New and Open; `revision` counts text changes (human or agent) under that id. */
 export interface DocIdentity {
@@ -97,9 +98,6 @@ function badOffset(state: EditorState, pos: number): boolean {
   return around.length === 2 && codePointSize(codePointAt(around, 0)) === 2;
 }
 
-// With `u`, a well-formed pair is one code point, so this matches only lone surrogates
-// (String.isWellFormed is ES2024; the build targets ES2022 / Safari 16).
-const LONE_SURROGATE = /\p{Cs}/u;
 
 const fail = (code: ApplyError, message: string): ApplyResult => ({ ok: false, code, message });
 
@@ -137,13 +135,16 @@ function check(target: EditTarget, documentId: string, revision: number, changes
 }
 
 /** Apply `changes` (pre-edit coordinates, any order, touching allowed) plus `effects` as one
- *  transaction and one undo step that never merges with human edits. Any failure: no mutation. */
+ *  transaction and one undo step that never merges with human edits. Any failure: no mutation.
+ *  `userEvent`: who made the edit (agents by default; #14 AI rewrites pass `input.ai`).
+ *  `selection`: the selection after the edit (post-edit coordinates); default: mapped through it. */
 export function applyChanges(
   target: EditTarget,
   documentId: string,
   revision: number,
   changes: readonly Change[],
   effects?: readonly StateEffect<unknown>[],
+  { userEvent = AGENT_USER_EVENT, selection }: { userEvent?: string; selection?: { anchor: number; head?: number } } = {},
 ): ApplyResult {
   const set = check(target, documentId, revision, changes);
   if (!(set instanceof ChangeSet)) return set;
@@ -152,9 +153,10 @@ export function applyChanges(
   if (set.empty) return { ok: true, revision };
   target.dispatch({
     changes: set,
+    selection,
     effects,
     annotations: isolateHistory.of("full"),
-    userEvent: AGENT_USER_EVENT,
+    userEvent,
     scrollIntoView: false,
   });
   return { ok: true, revision: getIdentity(target.state).revision };

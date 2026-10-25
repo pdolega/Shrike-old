@@ -166,14 +166,23 @@ function nextEntryId(): string {
 const step = (view: ViewTarget, effect: StateEffect<unknown>) =>
   view.dispatch({ effects: effect, annotations: isolateHistory.of("full"), userEvent: "sidecar", scrollIntoView: false });
 
+/** A new entry under a fresh id, as the effect that adds it (to bundle with a text change), for
+ *  a document of `docLength` (after that change); null if it isn't valid (empty kind, non-integer
+ *  v, range not in the document). */
+export function newEntryEffect(entry: Omit<SidecarEntry, "id">, docLength: number): { id: string; effect: StateEffect<unknown> } | null {
+  const id = nextEntryId();
+  const next = { ...entry, id, data: entry.data ?? null };
+  if (!validEntry(next, docLength)) return null;
+  return { id, effect: setEntryEffect.of({ id, entry: next }) };
+}
+
 /** Add an entry over `[from, to)`; returns its id, or null if it isn't valid (empty kind,
  *  non-integer v, range not in the document). */
 export function addEntry(view: ViewTarget, entry: Omit<SidecarEntry, "id">): string | null {
-  const id = nextEntryId();
-  const next = { ...entry, id, data: entry.data ?? null };
-  if (!validEntry(next, view.state.doc.length)) return null;
-  step(view, setEntryEffect.of({ id, entry: next }));
-  return id;
+  const added = newEntryEffect(entry, view.state.doc.length);
+  if (!added) return null;
+  step(view, added.effect);
+  return added.id;
 }
 
 /** Change an entry's v, range or data; false if there is no such entry or the result isn't valid. */
