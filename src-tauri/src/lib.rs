@@ -1,5 +1,7 @@
+mod fdcheck;
 mod files;
 mod grants;
+mod images;
 mod menu;
 mod prompt;
 mod recovery;
@@ -97,6 +99,8 @@ commands![
     files::pick_open_path,
     files::pick_save_path,
     prompt::ask_external_change,
+    images::load_image,
+    images::pick_image_folder,
     recovery::recovery_adopt,
     recovery::recovery_commit,
     recovery::recovery_discard,
@@ -120,6 +124,7 @@ fn manage_state<R: Runtime>(
         .manage(InitialFile(Mutex::new(initial)))
         .manage(grants)
         .manage(prompt::Dialogs(Box::new(prompt::Sheet)))
+        .manage(images::FolderPickers(Box::new(images::Panel)))
         .manage(TerminateGuard::default())
         .manage(Started(started))
 }
@@ -267,7 +272,7 @@ mod tests {
     fn commands_are_routed_through_handlers() {
         let app = || manage_state(mock_builder(), None, Grants::default(), Instant::now());
         // Missing arguments fail in argument parsing, after routing and before any I/O or panel.
-        for cmd in ["read_file", "write_file", "pick_save_path", "ask_external_change", "recovery_commit", "recovery_discard", "recovery_adopt"] {
+        for cmd in ["read_file", "write_file", "pick_save_path", "ask_external_change", "recovery_commit", "recovery_discard", "recovery_adopt", "load_image"] {
             let err = ipc_test::invoke(app(), cmd, serde_json::json!({})).unwrap_err().to_string();
             assert!(err.contains("missing required key"), "{cmd}: {err}");
         }
@@ -284,6 +289,7 @@ mod tests {
             .unwrap();
         // The lookups the commands do (by type: a wrongly typed registration fails here).
         assert!(app.try_state::<prompt::Dialogs>().is_some());
+        assert!(app.try_state::<images::FolderPickers>().is_some());
         assert!(app.try_state::<Grants>().is_some());
         assert!(app.try_state::<TerminateGuard>().is_some());
         assert!(app.try_state::<Started>().is_some());

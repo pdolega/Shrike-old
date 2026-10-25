@@ -16,7 +16,7 @@ fn decode(bytes: Vec<u8>, path: &Path) -> Result<String, String> {
 /// The file's identity and modification state, (device, inode, mtime in ns, size), recorded when
 /// we read or wrote it. Opaque to the frontend, which hands it back with the next save of that
 /// path; a string because inode and mtime-in-ns don't fit a JS number.
-fn baseline(m: &fs::Metadata) -> String {
+pub(crate) fn baseline(m: &fs::Metadata) -> String {
     format!("{}:{}:{}.{:09}:{}", m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.size())
 }
 

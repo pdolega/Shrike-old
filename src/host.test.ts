@@ -1,5 +1,5 @@
 import { expect, test, vi } from "vitest";
-import { fileHost, recoveryStore, type Invoke } from "./host";
+import { fileHost, imageHost, recoveryStore, type Invoke } from "./host";
 
 function setup() {
   const backend = vi.fn<(cmd: string, args?: Record<string, unknown>) => Promise<unknown>>();
@@ -71,4 +71,31 @@ test("recoveryStore forwards to recovery_commit / recovery_discard and passes re
   expect(backend).toHaveBeenLastCalledWith("recovery_adopt", { id: "i", generation: 2 });
   backend.mockRejectedValueOnce("io");
   await expect(store.discard("i", 2)).rejects.toBe("io");
+});
+
+/** A `load_image` raw response (images.rs `frame`). */
+function frame(header: { key: string; mime: string; unchanged: boolean }, bytes: number[] = []): ArrayBuffer {
+  const h = new TextEncoder().encode(JSON.stringify(header));
+  const out = new Uint8Array(4 + h.length + bytes.length);
+  new DataView(out.buffer).setUint32(0, h.length);
+  out.set(h, 4);
+  out.set(bytes, 4 + h.length);
+  return out.buffer;
+}
+
+test("#18 imageHost: load forwards doc, src and have, and parses the framed response", async () => {
+  const backend = vi.fn<(cmd: string, args?: Record<string, unknown>) => Promise<unknown>>();
+  const host = imageHost(backend as unknown as Invoke);
+  backend.mockResolvedValueOnce(frame({ key: "k1", mime: "image/png", unchanged: false }, [1, 2, 3]));
+  const got = await host.load("/d/a.md", "x.png", null);
+  expect(backend).toHaveBeenLastCalledWith("load_image", { doc: "/d/a.md", src: "x.png", have: null });
+  expect({ ...got, bytes: [...got.bytes!] }).toEqual({ key: "k1", mime: "image/png", bytes: [1, 2, 3] });
+  backend.mockResolvedValueOnce(frame({ key: "k1", mime: "", unchanged: true }));
+  expect(await host.load("/d/a.md", "x.png", "k1")).toEqual({ key: "k1", mime: "", bytes: null });
+  expect(backend).toHaveBeenLastCalledWith("load_image", { doc: "/d/a.md", src: "x.png", have: "k1" });
+  backend.mockRejectedValueOnce({ code: "denied", message: "no" });
+  await expect(host.load("/d/a.md", "../x.png", null)).rejects.toEqual({ code: "denied", message: "no" });
+  backend.mockResolvedValueOnce(null);
+  await expect(host.pickFolder(null)).resolves.toBeNull();
+  expect(backend).toHaveBeenLastCalledWith("pick_image_folder", { doc: null });
 });

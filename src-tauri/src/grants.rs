@@ -6,6 +6,8 @@
 //!   snapshot's path, which had a grant when it was committed — `recovery::recovery_commit`),
 //! - later: MCP `open_file` consent (#9), via [`Grants::grant`] (read + write, exact canonical
 //!   path, app-session lifetime).
+//! - The image folder panel (#18, `images::pick_image_folder`), via [`Grants::grant_image_folder`]:
+//!   a folder kind of its own (below).
 //!
 //! Keys are canonical paths and every check re-canonicalizes the requested path, so a symlink
 //! retargeted after its grant resolves to a different (ungranted) file. [`Checked`] carries the
@@ -13,15 +15,17 @@
 //!
 //! The lock is held only for map lookups/inserts; path resolution and file I/O happen outside it.
 //!
-//! #18 seam: per-folder image approval is a separate grant kind. Store it in its own map with its
-//! own lookup used only by the image loader (after containment and symlink checks); [`Grants::check`]
-//! must never consult it, so a folder approval never lets `read_file` read files in that folder.
+//! Image folders (#18): a separate grant kind, read-only by construction — its own set of canonical
+//! directories with its own lookup, [`Grants::in_image_folder`] (and [`Grants::image_folders_named`]), used only by the image loader
+//! (`images.rs`, around its containment and symlink checks). [`Grants::check`] never consults it, so
+//! a folder approval never lets `read_file`/`write_file` touch a file in that folder; the loader
+//! never consults the file grants.
 //!
 //! Recovery storage (#11): a narrow rule beside the file map, [`recovery_file`] — only
 //! `<recovery dir>/<document id>.json`, the id a file-name-safe token. `recovery.rs` touches no
 //! other path (plus its own temp files in that dir) and keeps the ordering and persistence.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -69,6 +73,24 @@ struct Table {
     /// Launch paths that couldn't be resolved (raw path → error), so opening one reports the real
     /// error instead of "no access". Only launch paths: no existence oracle for arbitrary paths.
     launch_errors: HashMap<PathBuf, String>,
+    /// Folders whose images the rendered view may show (#18).
+    image_folders: HashSet<ImageFolder>,
+}
+
+/// An image folder grant (#18): its canonical path, and the path as the user picked it (an alias a
+/// source may be spelled through, e.g. `/tmp/x` for `/private/tmp/x`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ImageFolder {
+    canonical: PathBuf,
+    picked: PathBuf,
+}
+
+/// `prefix`'s components lead `path`'s, names compared case-insensitively (APFS's default).
+fn leads_ignoring_case(prefix: &Path, path: &Path) -> bool {
+    let mut p = path.components();
+    prefix.components().all(|c| {
+        p.next().is_some_and(|q| c == q || c.as_os_str().to_string_lossy().to_lowercase() == q.as_os_str().to_string_lossy().to_lowercase())
+    })
 }
 
 /// App-wide grant table (Tauri managed state).
@@ -100,6 +122,42 @@ impl Grants {
         // Every check re-canonicalizes the requested path and looks the result up, so the raw key
         // matches only while `path` still resolves to itself.
         self.table().files.insert(path.to_path_buf(), Access::READ_WRITE);
+    }
+
+    /// Grant reading images under the folder at `dir` (#18; the user picked it in the image folder
+    /// panel); returns its canonical form. Only a directory.
+    pub fn grant_image_folder(&self, dir: &Path) -> io::Result<PathBuf> {
+        let canon = fs::canonicalize(dir)?;
+        if !fs::metadata(&canon)?.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a folder"));
+        }
+        let picked = if dir.is_absolute() { dir.to_path_buf() } else { canon.clone() };
+        self.table().image_folders.insert(ImageFolder { canonical: canon.clone(), picked });
+        Ok(canon)
+    }
+
+    /// The granted image folder that `canonical` (already `realpath`ed) lies inside, if any:
+    /// component-wise and exact, so `/a/imgs-x` is not inside `/a/imgs`.
+    pub fn in_image_folder(&self, canonical: &Path) -> bool {
+        self.table().image_folders.iter().any(|f| canonical.starts_with(&f.canonical))
+    }
+
+    /// Every image grant a lexical (not `realpath`ed) `path` is spelled inside — through the
+    /// canonical folder or the folder as picked, names compared case-insensitively — as (the
+    /// grant's canonical folder, how many leading components of `path` name it). The caller must
+    /// still check that those components resolve to that folder, and try the next on failure (a
+    /// stale grant must not shadow a valid one).
+    pub fn image_folders_named(&self, path: &Path) -> Vec<(PathBuf, usize)> {
+        let t = self.table();
+        let mut out = Vec::new();
+        for f in &t.image_folders {
+            for p in [&f.canonical, &f.picked] {
+                if leads_ignoring_case(p, path) {
+                    out.push((f.canonical.clone(), p.components().count()));
+                }
+            }
+        }
+        out
     }
 
     /// Test hook: key `path` exactly as given (as a grant made before the file existed would).
@@ -186,8 +244,13 @@ impl Grants {
     pub fn save_panel_start(&self, suggested: &str) -> (Option<PathBuf>, Option<String>) {
         let p = Path::new(suggested);
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
-        let dir = self.check(p, Op::Write).ok().and_then(|c| c.path.parent().map(Path::to_path_buf));
-        (dir, name)
+        (self.granted_folder(p, Op::Write), name)
+    }
+
+    /// The folder of `path` if `path` is a file granted for `op` (the open document): where a
+    /// native panel may start, so the webview can't aim one at an arbitrary folder.
+    pub fn granted_folder(&self, path: &Path, op: Op) -> Option<PathBuf> {
+        self.check(path, op).ok()?.path.parent().map(Path::to_path_buf)
     }
 }
 

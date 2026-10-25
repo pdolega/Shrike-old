@@ -2,6 +2,7 @@ import type { EditorState, Text, TransactionSpec } from "@codemirror/state";
 import { createEditorState, getMode } from "./editor";
 import { getPersisted, metadataChanged, type Persisted } from "./bridge";
 import { DEFAULT_FORMAT, decode, encode, type FileFormat } from "./doc";
+import { setDocumentPath } from "./images";
 
 export type SaveChoice = "save" | "discard" | "cancel";
 export type ExternalChange = "changed" | "deleted";
@@ -224,7 +225,7 @@ export class DocumentController {
     recovered = false,
   ): void {
     const mode = getMode(this.editor.getState());
-    this.editor.setState(createEditorState(text, mode, this.onDocChanged, identity));
+    this.editor.setState(createEditorState(text, mode, this.onDocChanged, identity, path));
     this.saved = recovered ? null : this.editor.getState().doc;
     this.format = format;
     this.path = path;
@@ -289,6 +290,8 @@ export class DocumentController {
       }
       if (written.status === "saved") {
         this.saved = state.doc;
+        // Images (#18) resolve against the document's folder: a save that moved it re-bases them.
+        if (written.path !== this.path) this.editor.dispatch({ effects: setDocumentPath.of(written.path) });
         this.path = written.path;
         this.baseline = written.baseline;
         this.refreshTitle();

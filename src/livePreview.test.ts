@@ -464,3 +464,35 @@ describe("performance", () => {
     expect((performance.now() - t0) / 5).toBeLessThan(10);
   });
 });
+
+describe("tables (#18): styled source", () => {
+  const TABLE = "x\n\n| Name | Qty |\n|:-----|----:|\n| pear | 3   |\n| fig  | 12  |\n\nend\n";
+  const lineAt = (doc: string, text: string) => doc.indexOf(text);
+
+  test("header, delimiter row and body rows get line classes; pipes are marked", () => {
+    const ds = decos(TABLE, cursor(0));
+    const lineCls = (text: string) => ds.filter((d) => d.from === lineAt(TABLE, text) && d.from === d.to).map((d) => d.cls);
+    expect(lineCls("| Name")).toEqual(["cm-table cm-table-header"]);
+    expect(lineCls("|:----")).toEqual(["cm-table cm-table-delim"]);
+    expect(lineCls("| pear")).toEqual(["cm-table"]);
+    expect(lineCls("| fig")).toEqual(["cm-table"]);
+    const pipes = ds.filter((d) => d.cls === "cm-table-pipe");
+    expect(pipes.map((d) => TABLE.slice(d.from, d.to))).toEqual(Array(9).fill("|"));
+    expect(ds.some((d) => d.from === lineAt(TABLE, "x") && d.cls?.startsWith("cm-table"))).toBe(false);
+  });
+
+  test("never hides real text: no table character is hidden or replaced, on or off the cursor line", () => {
+    for (const sel of [0, TABLE.indexOf("pear"), TABLE.indexOf(":-")]) {
+      const ds = decos(TABLE, cursor(sel));
+      expect(ds.filter((d) => d.hidden || d.widget)).toEqual([]);
+    }
+  });
+
+  test("cell text stays the document text: inline markers in a cell follow the usual rule only", () => {
+    const doc = "a\n\n| **b** | c |\n|---|---|\n| d | e |\n";
+    const off = hiddenText(doc, decos(doc, cursor(0)));
+    expect(off).toEqual(["**", "**"]);
+    expect(hiddenText(doc, decos(doc, cursor(doc.indexOf("b"))))).toEqual([]);
+  });
+
+});

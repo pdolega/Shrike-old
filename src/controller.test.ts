@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import type { EditorState, TransactionSpec } from "@codemirror/state";
 import { undo } from "@codemirror/commands";
 import { getIdentity } from "./bridge";
+import { getDocumentPath } from "./images";
 import { DocumentController, displayName, type ExternalChoice, type Host, type Recovery, type SaveChoice } from "./controller";
 
 type Opts = {
@@ -623,4 +624,17 @@ test("corpus round-trips byte-identical through decode → editor → encode", a
       expect(files[path] === variant).toBe(true); // avoid printing a 10 MB diff
     }
   }
+});
+
+describe("#18 document path for images", () => {
+  test("Untitled has none; Open sets it; Save As and a save to a new realpath move it", async () => {
+    const { c, getState, type } = setup({ files: { "/d/a.md": "x" }, realpath: { "/tmp/new.md": "/private/tmp/new.md" } });
+    expect(getDocumentPath(getState())).toBeNull();
+    await c.open();
+    expect(getDocumentPath(getState())).toBe("/d/a.md");
+    type("y");
+    expect(await c.saveAs()).toBe(true);
+    expect(getDocumentPath(getState())).toBe("/private/tmp/new.md");
+    expect(c.path).toBe("/private/tmp/new.md");
+  });
 });

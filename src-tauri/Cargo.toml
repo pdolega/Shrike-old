@@ -20,6 +20,8 @@ serde_json = "1"
 # Same version as tauri-plugin-dialog; used directly for the external-change prompt (prompt.rs).
 rfd = { version = "0.16", default-features = false }
 raw-window-handle = "0.6"
+# Images (#18): a deadline on the blocking read.
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

@@ -14,8 +14,13 @@ const MARK: Record<string, Decoration> = {
 const HEADING = [1, 2, 3, 4, 5, 6].map((n) => Decoration.line({ class: `cm-h${n}` }));
 const CODEBLOCK = Decoration.line({ class: "cm-codeblock" });
 const QUOTE = Decoration.line({ class: "cm-quote" });
+/** Tables (#18) are styled source: line and mark decorations only, every character stays. */
+const TABLE_HEADER = Decoration.line({ class: "cm-table cm-table-header" });
+const TABLE_DELIM = Decoration.line({ class: "cm-table cm-table-delim" });
+const TABLE_ROW = Decoration.line({ class: "cm-table" });
+const TABLE_PIPE = Decoration.mark({ class: "cm-table-pipe" });
 const HIDDEN = Decoration.replace({ hiddenMarker: true });
-const PRIO = { heading: 3, code: 2, quote: 1 } as const;
+const PRIO = { heading: 3, code: 2, table: 2, quote: 1 } as const;
 
 /** A GFM task marker (`[ ]`, `[x]`, `[X]`) drawn as a checkbox off the active line. Mouse events
  *  reach the editor (`taskClick`), which toggles the source instead of the native checkbox. */
@@ -48,7 +53,7 @@ export const revealedRanges = Facet.define<{ from: number; to: number }>({ compa
 /** A line is active (markers shown) if any selection range or revealed range touches it, incl. an
  *  empty cursor range. Checked per visible line, so cost is independent of how many lines the
  *  selection spans. */
-function isActive(state: EditorState, revealed: readonly { from: number; to: number }[], line: { from: number; to: number }): boolean {
+export function isActive(state: EditorState, revealed: readonly { from: number; to: number }[], line: { from: number; to: number }): boolean {
   for (const r of state.selection.ranges) if (r.from <= line.to && r.to >= line.from) return true;
   for (const r of revealed) if (r.from <= line.to && r.to >= line.from) return true;
   return false;
@@ -103,6 +108,13 @@ export function buildDecorations(
           eachLine(Math.max(node.from, from), Math.min(node.to, to), (l) => setLine(l, CODEBLOCK, PRIO.code));
         else if (name === "Blockquote")
           eachLine(Math.max(node.from, from), Math.min(node.to, to), (l) => setLine(l, QUOTE, PRIO.quote));
+        else if (name === "TableHeader") setLine(node.from, TABLE_HEADER, PRIO.table);
+        else if (name === "TableRow") setLine(node.from, TABLE_ROW, PRIO.table);
+        else if (name === "TableDelimiter") {
+          // A Table's own delimiter child is the `|---|:-:|` row; in a header or row it is a pipe.
+          if (node.node.parent?.name === "Table") setLine(node.from, TABLE_DELIM, PRIO.table);
+          else add(TABLE_PIPE, Math.max(node.from, from), Math.min(node.to, to), name);
+        }
 
         const mark = MARK[name];
         if (mark) add(mark, Math.max(node.from, from), Math.min(node.to, to), name);
@@ -115,8 +127,9 @@ export function buildDecorations(
           if (name === "HeaderMark" && state.sliceDoc(end, end + 1) === " ") end++;
           hide(node.from, end, from, to);
         } else if (name === "Link" || name === "Image") {
-          // Only inline links with a non-empty label hide syntax. Images, reference links and
-          // bracketed text the parser calls Link (`arr[0]`, `[note]`, `foo[^1]`) stay fully visible.
+          // Only inline links with a non-empty label hide syntax. Reference links and bracketed
+          // text the parser calls Link (`arr[0]`, `[note]`, `foo[^1]`) stay fully visible; images
+          // are never hidden here (images.ts replaces a loaded one off the active line).
           const marks = node.node.getChildren("LinkMark");
           if (name === "Link" && marks.length >= 2 && node.node.getChild("URL") && marks[0].to < marks[1].from) {
             hide(marks[0].from, marks[0].to, from, to); // "[" or "!["

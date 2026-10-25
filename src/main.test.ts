@@ -15,6 +15,10 @@ const probe = vi.hoisted(() => ({
   recover: vi.fn(async () => (probe.log.push("recover"), false)),
   /** The controller's constructor arguments after `host`. */
   args: [] as unknown[],
+  viewSetState: vi.fn(() => void probe.log.push("setState")),
+  /** #18: the image cache's documentReplaced, and the host main.ts installed. */
+  imagesReplaced: vi.fn(() => void probe.log.push("images documentReplaced")),
+  imageHost: undefined as unknown,
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: probe.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({
@@ -32,8 +36,12 @@ vi.mock("@tauri-apps/api/window", () => ({
   }),
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ message: vi.fn(async () => {}) }));
-vi.mock("@codemirror/view", () => ({ EditorView: class { focus() {} dispatch = probe.editorDispatch; } }));
+vi.mock("@codemirror/view", () => ({ EditorView: class { focus() {} dispatch = probe.editorDispatch; setState = probe.viewSetState; } }));
 vi.mock("./editor", () => ({ setEditableEffect: { of: vi.fn() }, toggleModeEffect: vi.fn() }));
+vi.mock("./images", () => ({
+  imageCache: { documentReplaced: probe.imagesReplaced },
+  setImageHost: vi.fn((h: unknown) => void (probe.imageHost = h)),
+}));
 vi.mock("./controller", () => ({
   DocumentController: class {
     closeAndQuit = probe.closeAndQuit;
@@ -144,4 +152,21 @@ test("the controller's recovery hook discards through Rust and flushes the sched
   await recovery.adopt("id", 7);
   expect(probe.invoke).toHaveBeenLastCalledWith("recovery_adopt", { id: "id", generation: 7 });
   expect(probe.invoke).toHaveBeenCalledWith("recovery_discard", { id: "d", highWater: 0 });
+});
+
+test("the editor adapter's setState revokes the old document's images first, then installs the state", () => {
+  const editor = probe.args[0] as { setState(s: unknown): void };
+  probe.log.length = 0;
+  const s = {};
+  editor.setState(s);
+  expect(probe.log).toEqual(["images documentReplaced", "setState"]);
+  expect(probe.viewSetState).toHaveBeenLastCalledWith(s);
+});
+test("#18: the image host is installed and forwards to load_image / pick_image_folder", async () => {
+  const h = probe.imageHost as { load(d: string, s: string, have: string | null): Promise<unknown>; pickFolder(d: string | null): Promise<unknown> };
+  expect(h).toBeDefined();
+  probe.invoke.mockClear();
+  probe.invoke.mockResolvedValueOnce("/d");
+  await expect(h.pickFolder("/d/a.md")).resolves.toBe("/d");
+  expect(probe.invoke).toHaveBeenCalledExactlyOnceWith("pick_image_folder", { doc: "/d/a.md" });
 });
