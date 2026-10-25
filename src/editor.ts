@@ -5,6 +5,7 @@ import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { tags as t } from "@lezer/highlight";
 import { livePreview } from "./livePreview";
+import { documentPath, imagePreview } from "./images";
 import { documentIdentity, getGeneration, type Persisted } from "./bridge";
 
 export type ViewMode = "rendered" | "source";
@@ -23,7 +24,9 @@ const sourceHighlight = syntaxHighlighting(
 
 const modeCompartment = new Compartment();
 const editableCompartment = new Compartment();
-const modeExtension = (mode: ViewMode): Extension => (mode === "rendered" ? livePreview : sourceHighlight);
+/** The rendered view: live preview plus images (#18); source view has neither. */
+const rendered: Extension = [livePreview, imagePreview];
+const modeExtension = (mode: ViewMode): Extension => (mode === "rendered" ? rendered : sourceHighlight);
 
 export const editorKeymap: readonly KeyBinding[] = [
   ...defaultKeymap.filter((b) => b.key !== "Mod-/" && b.run !== toggleComment && b.run !== toggleBlockComment),
@@ -40,13 +43,21 @@ export const persistedChange = (u: { state: EditorState; startState: EditorState
   getGeneration(u.state) !== getGeneration(u.startState);
 
 /** `identity` omitted = a new document (fresh id, revision 0). `onDocChanged`: after any
- *  persisted change (text or payload). */
-export function createEditorState(text: string, mode: ViewMode, onDocChanged?: () => void, identity?: Persisted): EditorState {
+ *  persisted change (text or payload). `path`: the document's canonical path (null: Untitled),
+ *  the base of its images (#18). */
+export function createEditorState(
+  text: string,
+  mode: ViewMode,
+  onDocChanged?: () => void,
+  identity?: Persisted,
+  path: string | null = null,
+): EditorState {
   return EditorState.create({
     doc: text,
     extensions: [
       documentIdentity(identity),
       history(),
+      documentPath(path), // #18: outside the mode compartment, so ⌘/ keeps it
       keymap.of(editorKeymap),
       EditorView.lineWrapping,
       markdown({ base: markdownLanguage }),
@@ -58,7 +69,7 @@ export function createEditorState(text: string, mode: ViewMode, onDocChanged?: (
 }
 
 export function getMode(state: EditorState): ViewMode {
-  return modeCompartment.get(state) === livePreview ? "rendered" : "source";
+  return modeCompartment.get(state) === rendered ? "rendered" : "source";
 }
 
 export function toggleModeEffect(state: EditorState): StateEffect<unknown> {

@@ -7,7 +7,8 @@ import { message } from "@tauri-apps/plugin-dialog";
 import { Autosave } from "./autosave";
 import { DocumentController, type ExternalChoice, type Host, type SaveChoice, type Snapshot } from "./controller";
 import { setEditableEffect, toggleModeEffect } from "./editor";
-import { fileHost, recoveryStore } from "./host";
+import { fileHost, imageHost, recoveryStore } from "./host";
+import { imageCache, setImageHost } from "./images";
 import { quitter } from "./quit";
 
 /** `revealed`: the window is visible (the recovery prompt is a sheet on it). */
@@ -81,12 +82,14 @@ async function boot() {
       titleTimer = setTimeout(() => controller.refreshTitle(), 150);
     };
 
+    setImageHost(imageHost(invoke));
     const store = recoveryStore(invoke);
     const controller = new DocumentController(
       host,
       {
         getState: () => ev.state,
-        setState: (s) => ev.setState(s),
+        // A new document state: its images' blob URLs are revoked (#18: the cache is per document session).
+        setState: (s) => (imageCache.documentReplaced(), ev.setState(s)),
         dispatch: (spec) => ev.dispatch(spec),
         setEditable: (on) => ev.dispatch({ effects: setEditableEffect(on) }),
       },

@@ -14,7 +14,7 @@
       { "label": "main", "title": "Shrike", "width": 900, "height": 820, "visible": false }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'",
+      "csp": "default-src 'self'; img-src 'self' blob:; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'",
       "dangerousDisableAssetCspModification": ["style-src"]
     }
   },
