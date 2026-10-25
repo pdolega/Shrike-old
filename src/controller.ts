@@ -6,8 +6,11 @@ export type SaveChoice = "save" | "discard" | "cancel";
 
 export interface Host {
   readFile(path: string): Promise<string>;
-  writeFile(path: string, contents: string): Promise<void>;
+  /** Resolves to the document's new path: realpath of the written file. */
+  writeFile(path: string, contents: string): Promise<string>;
+  /** Shows the Open panel; resolves to the chosen file's canonical path (now granted) or null. */
   pickOpenPath(): Promise<string | null>;
+  /** Shows the Save panel; resolves to the chosen (granted) path or null. */
   pickSavePath(suggested: string): Promise<string | null>;
   askSaveChanges(name: string): Promise<SaveChoice>;
   showError(title: string, message: string): Promise<void>;
@@ -148,14 +151,15 @@ export class DocumentController {
 
   private async writeTo(path: string): Promise<boolean> {
     const state = this.editor.getState(); // snapshot: edits typed during the write stay dirty
+    let written: string;
     try {
-      await this.host.writeFile(path, encode(state.doc.toString(), this.format));
+      written = await this.host.writeFile(path, encode(state.doc.toString(), this.format));
     } catch (e) {
       await this.host.showError("Could not save file", String(e));
       return false;
     }
     this.saved = state.doc;
-    this.path = path;
+    this.path = written;
     this.refreshTitle();
     return true;
   }

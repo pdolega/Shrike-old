@@ -1,10 +1,14 @@
 mod files;
+mod grants;
 mod menu;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
-use tauri::{Emitter, Manager, RunEvent};
+use tauri::ipc::Invoke;
+use tauri::{Emitter, Manager, RunEvent, Runtime};
+
+use grants::Grants;
 
 /// File passed on the command line or via Finder before the frontend was ready.
 struct InitialFile(Mutex<Option<String>>);
@@ -18,7 +22,7 @@ fn take_initial_file(state: tauri::State<InitialFile>) -> Option<String> {
 }
 
 #[tauri::command]
-fn quit_app(app: tauri::AppHandle) {
+fn quit_app<R: Runtime>(app: tauri::AppHandle<R>) {
     app.state::<Quitting>().0.store(true, Ordering::SeqCst);
     app.exit(0);
 }
@@ -31,31 +35,46 @@ fn mark_ready(state: tauri::State<Started>) {
     }
 }
 
-/// Absolute, symlink-resolved path for a launch file; falls back to the raw path if it can't be
-/// resolved (e.g. missing file), so open still reports the real error.
-fn absolute(path: &str) -> String {
-    std::fs::canonicalize(path).map_or_else(|_| path.to_owned(), |p| p.to_string_lossy().into_owned())
+/// Defines the app's command table, [`handlers`], and (for tests) the names it registers, from
+/// one list so they can't drift apart.
+macro_rules! commands {
+    ($($($seg:ident)::+),* $(,)?) => {
+        /// The app's command table; also used by the IPC tests, so they exercise the real registration.
+        pub(crate) fn handlers<R: Runtime>() -> impl Fn(Invoke<R>) -> bool + Send + Sync + 'static {
+            tauri::generate_handler![$($($seg)::+),*]
+        }
+
+        /// Path of each registered command, e.g. "files :: read_file".
+        #[cfg(test)]
+        const COMMAND_PATHS: &[&str] = &[$(stringify!($($seg)::+)),*];
+    };
 }
+
+commands![
+    files::read_file,
+    files::write_file,
+    files::pick_open_path,
+    files::pick_save_path,
+    take_initial_file,
+    quit_app,
+    mark_ready,
+];
 
 pub fn run() {
     let started = Instant::now();
-    let initial = std::env::args().skip(1).find(|a| !a.starts_with('-')).map(|a| absolute(&a));
+    let grants = Grants::default();
+    let initial = std::env::args().skip(1).find(|a| !a.starts_with('-')).map(|a| grants.grant_launch(&a));
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(InitialFile(Mutex::new(initial)))
+        .manage(grants)
         .manage(Quitting(AtomicBool::new(false)))
         .manage(Started(started))
         .menu(menu::build)
         .on_menu_event(|app, event| {
             let _ = app.emit("menu", event.id().as_ref());
         })
-        .invoke_handler(tauri::generate_handler![
-            files::read_file,
-            files::write_file,
-            take_initial_file,
-            quit_app,
-            mark_ready
-        ])
+        .invoke_handler(handlers())
         .build(tauri::generate_context!())
         .expect("error while building Shrike");
 
@@ -72,7 +91,7 @@ pub fn run() {
         #[cfg(target_os = "macos")]
         RunEvent::Opened { urls } => {
             if let Some(path) = urls.iter().find_map(|u| u.to_file_path().ok()) {
-                let p = absolute(&path.to_string_lossy());
+                let p = app.state::<Grants>().grant_launch(&path.to_string_lossy());
                 *app.state::<InitialFile>().0.lock().unwrap() = Some(p.clone());
                 let _ = app.emit("open-path", p);
             }
@@ -81,27 +100,94 @@ pub fn run() {
     });
 }
 
+/// Drives commands through Tauri's mock IPC with the real [`handlers`] table.
+#[cfg(test)]
+pub(crate) mod ipc_test {
+    use tauri::ipc::{CallbackFn, InvokeBody};
+    use tauri::test::{get_ipc_response, mock_context, noop_assets, MockRuntime, INVOKE_KEY};
+    use tauri::webview::InvokeRequest;
+
+    /// Invoke `cmd` on an app built from `builder` (pre-loaded with whatever state the test needs).
+    pub fn invoke(
+        builder: tauri::Builder<MockRuntime>,
+        cmd: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, serde_json::Value> {
+        let app = builder.invoke_handler(crate::handlers()).build(mock_context(noop_assets())).unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+        let req = InvokeRequest {
+            cmd: cmd.into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: "tauri://localhost".parse().unwrap(),
+            body: InvokeBody::Json(body),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_string(),
+        };
+        get_ipc_response(&webview, req).map(|b| b.deserialize::<serde_json::Value>().unwrap())
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::absolute;
+    use super::*;
+    use tauri::test::mock_builder;
 
-    #[test]
-    fn relative_path_becomes_absolute() {
-        let dir = std::env::temp_dir().join(format!("shrike-abs-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("a.md"), "x").unwrap();
-        let cwd = std::env::current_dir().unwrap();
-        std::env::set_current_dir(&dir).unwrap();
-        let got = absolute("a.md");
-        std::env::set_current_dir(cwd).unwrap();
-        let want = std::fs::canonicalize(dir.join("a.md")).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(got, want.to_string_lossy());
-        assert!(std::path::Path::new(&got).is_absolute());
+    /// Command names the frontend invokes: every `invoke("name"` / `invoke<T>("name"` in src/*.ts.
+    fn frontend_commands() -> Vec<String> {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src");
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let path = entry.unwrap().path();
+            let file = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !file.ends_with(".ts") || file.ends_with(".test.ts") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (i, _) in text.match_indices("invoke") {
+                let mut rest = &text[i + "invoke".len()..];
+                if let Some(generic) = rest.strip_prefix('<') {
+                    rest = &generic[generic.find('>').map_or(0, |e| e + 1)..];
+                }
+                if let Some(call) = rest.strip_prefix("(\"") {
+                    names.push(call[..call.find('"').unwrap()].to_owned());
+                }
+            }
+        }
+        names
+    }
+
+    fn registered() -> Vec<&'static str> {
+        COMMAND_PATHS.iter().map(|p| p.rsplit("::").next().unwrap().trim()).collect()
     }
 
     #[test]
-    fn unresolvable_path_is_kept_raw() {
-        assert_eq!(absolute("no/such/file.md"), "no/such/file.md");
+    fn every_command_the_frontend_invokes_is_registered() {
+        let invoked = frontend_commands();
+        let registered = registered();
+        // Every registered command is used (also proves the scan finds them all).
+        for name in &registered {
+            assert!(invoked.iter().any(|n| n == name), "scan missed {name}: {invoked:?}");
+        }
+        for name in &invoked {
+            assert!(registered.contains(&name.as_str()), "frontend invokes {name}, not in handlers(): {registered:?}");
+        }
+    }
+
+    /// Routed through the real table, i.e. not "command … not found". Commands that would open a
+    /// native panel or exit (pick_open_path, quit_app) can't run on the mock runtime; their names
+    /// are covered by the test above, which reads the same list `handlers()` is built from.
+    #[test]
+    fn commands_are_routed_through_handlers() {
+        let app = || mock_builder().manage(Grants::default()).manage(InitialFile(Mutex::new(None))).manage(Started(Instant::now()));
+        // Missing arguments fail in argument parsing, after routing and before any I/O or panel.
+        for cmd in ["read_file", "write_file", "pick_save_path"] {
+            let err = ipc_test::invoke(app(), cmd, serde_json::json!({})).unwrap_err().to_string();
+            assert!(err.contains("missing required key"), "{cmd}: {err}");
+        }
+        assert_eq!(ipc_test::invoke(app(), "take_initial_file", serde_json::json!({})).unwrap(), serde_json::Value::Null);
+        assert_eq!(ipc_test::invoke(app(), "mark_ready", serde_json::json!({})).unwrap(), serde_json::Value::Null);
+        let err = ipc_test::invoke(app(), "no_such_command", serde_json::json!({})).unwrap_err().to_string();
+        assert!(err.contains("not found"), "{err}");
     }
 }

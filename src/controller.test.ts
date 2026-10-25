@@ -10,6 +10,8 @@ type Opts = {
   choice?: SaveChoice;
   savePath?: string | null;
   writeFails?: boolean;
+  /** What writeFile reports as realpath(written path); default: the path itself. */
+  realpath?: Record<string, string>;
   duringRead?: () => void;
   duringWrite?: () => void;
 };
@@ -29,7 +31,9 @@ function setup(opts: Opts = {}) {
       await Promise.resolve();
       opts.duringWrite?.();
       if (opts.writeFails) throw `Could not save ${p}`;
-      files[p] = c;
+      const real = opts.realpath?.[p] ?? p;
+      files[real] = c;
+      return real;
     }),
     pickOpenPath: vi.fn(async () => Object.keys(files)[0] ?? null),
     pickSavePath: vi.fn(async () => (opts.savePath === undefined ? "/tmp/new.md" : opts.savePath)),
@@ -178,6 +182,18 @@ describe("save", () => {
     expect(files["/tmp/new.md"]).toBe("hello");
     expect(c.path).toBe("/tmp/new.md");
     expect(c.isDirty()).toBe(false);
+  });
+  test("save-as onto a symlink → document path is the realpath writeFile returns", async () => {
+    const { c, host, files, titles, type } = setup({ savePath: "/d/notes.md", realpath: { "/d/notes.md": "/d/real.md" } });
+    type("x");
+    expect(await c.saveAs()).toBe(true);
+    expect(host.writeFile).toHaveBeenCalledWith("/d/notes.md", "x");
+    expect(c.path).toBe("/d/real.md");
+    expect(titles.at(-1)).toBe("real.md");
+    type("y");
+    expect(await c.save()).toBe(true);
+    expect(host.writeFile).toHaveBeenLastCalledWith("/d/real.md", "xy");
+    expect(files["/d/real.md"]).toBe("xy");
   });
   test("save-as cancelled → false, still dirty, nothing written", async () => {
     const { c, host, type } = setup({ savePath: null });
