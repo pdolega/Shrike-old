@@ -357,9 +357,10 @@ mod tests {
         store.commit(s.clone()).unwrap();
         s.id = "open-doc".into();
         store.commit(s).unwrap(); // the page's id (the planted one was discarded by this commit)
-        ipc_test::invoke(b.manage(store), "quit_app", serde_json::json!({})).unwrap();
+        let (app, got) = ipc_test::invoke_keeping(b.manage(store), "quit_app", serde_json::json!({}));
+        got.unwrap();
         assert_eq!(fake.calls(), ["exit"]);
-        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).filter(|n| n != ".lock").collect();
+        let left = recovery::tests::files(&app.state::<recovery::Store>());
         assert!(left.is_empty(), "{left:?}");
     }
 

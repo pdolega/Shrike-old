@@ -455,7 +455,7 @@ describe("external changes (#10)", () => {
   });
 
   test("Reload of a deleted file: buffer, dirty state, path and identity kept; error shown", async () => {
-    const recovery = { discard: vi.fn(async () => {}) };
+    const recovery = { discard: vi.fn(async () => {}), flush: async () => {}, adopt: async () => {} };
     const ctx = await opened({ external: "reload", recovery });
     const { c } = ctx;
     recovery.discard.mockClear(); // Open released the previous document
@@ -514,7 +514,7 @@ describe("external changes (#10)", () => {
   });
 
   test("Reload reports a discard to recovery (#11) with the high-water; the new revision is past it", async () => {
-    const recovery = { discard: vi.fn(async () => {}) };
+    const recovery = { discard: vi.fn(async () => {}), flush: async () => {}, adopt: async () => {} };
     const ctx = await opened({ external: "reload", recovery });
     const { c } = ctx;
     recovery.discard.mockClear(); // Open released the previous document
@@ -540,6 +540,8 @@ describe("external changes (#10)", () => {
     const snapshots = new Map<string, { revision: number; text: string }>();
     const store = {
       discard: async (id: string, hw: number) => void (highWater.set(id, hw), snapshots.delete(id)),
+      flush: async () => {},
+      adopt: async () => {},
       write(id: string, revision: number, text: string): boolean {
         if (revision <= (highWater.get(id) ?? -1)) return false;
         snapshots.set(id, { revision, text });

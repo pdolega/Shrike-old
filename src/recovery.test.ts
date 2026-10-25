@@ -21,8 +21,7 @@ class Disk {
   stamp = (p: string) => `${p}#${this.versions[p] ?? 0}`;
   /** Another process rewrites `p`. */
   external(p: string, text: string) {
-    this.files[p] = text;
-    this.versions[p] = ++this.clock;
+    this.write(p, text);
   }
   write(p: string, text: string) {
     this.files[p] = text;

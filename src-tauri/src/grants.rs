@@ -2,7 +2,7 @@
 //! grants are recorded only by Rust code acting on a user choice:
 //! - the Open / Save / Save As dialogs (`files::pick_open_path`, `files::pick_save_path`),
 //! - CLI and Finder opens ([`Grants::grant_launch`], from `lib.rs`),
-//! - the user choosing Recover for a crash snapshot ([`Grants::grant_recovered`], #11: the
+//! - the user choosing Recover for a crash snapshot ([`Grants::grant_exact`], #11: the
 //!   snapshot's path, which had a grant when it was committed — `recovery::recovery_commit`),
 //! - later: MCP `open_file` consent (#9), via [`Grants::grant`] (read + write, exact canonical
 //!   path, app-session lifetime).
@@ -91,20 +91,11 @@ impl Grants {
         self.table().files.contains_key(path)
     }
 
-    /// Grant a recovered document's path (#11) — the canonical path stored in its snapshot. Only
-    /// that exact key is granted: if the path no longer resolves to
-    /// itself (a symlink swapped in between runs, a folder moved), the grant never follows it, and
-    /// a save reports the mismatch ("no access" / "may have been moved") instead of writing
-    /// elsewhere; it works again if the original comes back.
-    pub fn grant_recovered(&self, path: &Path) {
-        // Every check re-canonicalizes the requested path and looks the result up, so the raw key
-        // matches only while `path` still resolves to itself.
-        self.table().files.insert(path.to_path_buf(), Access::READ_WRITE);
-    }
-
-    /// Test hook: key `path` exactly as given (as a grant made before the file existed would).
-    #[cfg(test)]
-    fn files_insert_raw(&self, path: &Path) {
+    /// Grant `path` exactly as given, without resolving it (e.g. a recovered document's stored
+    /// canonical path, #11). Every check re-canonicalizes the requested path and looks the result
+    /// up, so the key matches only while `path` still resolves to itself: a symlink swapped in or a
+    /// folder moved makes a save report the mismatch instead of writing elsewhere.
+    pub fn grant_exact(&self, path: &Path) {
         self.table().files.insert(path.to_path_buf(), Access::READ_WRITE);
     }
 
@@ -464,7 +455,7 @@ pub(crate) mod tests {
         let m = fs::metadata(&on_disk).unwrap();
         let id = (m.dev(), m.ino());
         let g = Grants::default();
-        g.files_insert_raw(&key);
+        g.grant_exact(&key);
         assert!(g.check(&on_disk, Op::Write).is_err()); // key spelling only, as after a new-file grant
         assert_eq!(g.grant_written(&key, id), on_disk);
         assert_eq!(g.check(&on_disk, Op::Write).unwrap().path, on_disk);
@@ -475,7 +466,7 @@ pub(crate) mod tests {
         let (_d, dir) = dir();
         let Some((key, on_disk)) = cafe(&dir, "secret") else { return };
         let g = Grants::default();
-        g.files_insert_raw(&key);
+        g.grant_exact(&key);
         let other = fs::metadata(dir.as_path()).unwrap();
         g.grant_written(&key, (other.dev(), other.ino()));
         assert!(g.check(&on_disk, Op::Read).is_err());
@@ -500,7 +491,7 @@ pub(crate) mod tests {
         fs::remove_file(&a).unwrap();
         symlink(&other, &a).unwrap(); // between runs
         let g = Grants::default();
-        g.grant_recovered(&a);
+        g.grant_exact(&a);
         assert!(g.check(&a, Op::Write).is_err(), "resolves to other.md: not granted");
         assert!(g.check(&other, Op::Write).is_err());
         assert!(write_granted(&g, &a, "mine").is_err());
@@ -517,7 +508,7 @@ pub(crate) mod tests {
         let a = d.join("a.md");
         fs::write(&a, "doc").unwrap();
         let g = Grants::default();
-        g.grant_recovered(&a);
+        g.grant_exact(&a);
         assert_eq!(read_granted(&g, &a).unwrap(), "doc");
     }
 }

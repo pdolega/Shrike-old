@@ -97,17 +97,17 @@ pub async fn ask_external_change<R: Runtime>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
     /// (title, button labels) of a dialog shown.
-    type Seen = (String, Vec<String>);
+    pub(crate) type Seen = (String, Vec<String>);
 
     /// Ends every dialog with `result`; records what was shown.
-    struct Fake {
-        result: MessageDialogResult,
-        shown: Arc<Mutex<Vec<Seen>>>,
+    pub(crate) struct Fake {
+        pub(crate) result: MessageDialogResult,
+        pub(crate) shown: Arc<Mutex<Vec<Seen>>>,
     }
 
     impl Dialog for Fake {

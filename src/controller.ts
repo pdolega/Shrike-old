@@ -34,9 +34,9 @@ export interface Snapshot extends Persisted {
 export interface Recovery {
   discard(id: string, highWater: number): Promise<void>;
   /** Snapshot (or, if clean, drop) the current state now, after any snapshot in progress. */
-  flush?(): Promise<void>;
+  flush(): Promise<void>;
   /** The recovered snapshot `id` is now the open document (its guard passed, it loaded). */
-  adopt?(id: string, generation: number): Promise<void>;
+  adopt(id: string, generation: number): Promise<void>;
 }
 
 export interface Host {
@@ -127,9 +127,7 @@ export class DocumentController {
 
   newDocument = () => this.exclusive(async () => {
     if (!(await this.doConfirmDiscard())) return;
-    const old = this.persisted();
-    this.load("", DEFAULT_FORMAT, null, null);
-    await this.release(old.id, old.generation);
+    await this.load("", DEFAULT_FORMAT, null, null);
   }, undefined);
 
   open = () => this.exclusive(async () => {
@@ -176,13 +174,11 @@ export class DocumentController {
   recover = () => this.exclusive(async () => {
     const s = await this.host.takeRecovery();
     if (!s || !(await this.doConfirmDiscard())) return false;
-    const old = this.persisted();
     // #13: install `s.extra` here instead of reading the sidecar from disk.
-    this.load(s.text, s.format, s.path, s.baseline, { id: s.id, revision: s.revision, generation: s.generation }, true);
-    if (old.id !== s.id) await this.release(old.id, old.generation);
+    await this.load(s.text, s.format, s.path, s.baseline, { id: s.id, revision: s.revision, generation: s.generation }, true);
     // Only now (not when Recover was clicked): a cancelled guard leaves the snapshot unclaimed.
     try {
-      await this.recovery?.adopt?.(s.id, s.generation);
+      await this.recovery?.adopt(s.id, s.generation);
     } catch (e) {
       console.error("Shrike: could not record the recovered document", e);
     }
@@ -214,15 +210,17 @@ export class DocumentController {
   /** New, Open, Reload and recovery: a fresh state, so no undo history; clean unless `recovered`.
    *  Without `identity` (New, Open) a fresh document id (bridge.ts): agents holding the old id get
    *  `wrong_document`. Reload passes the kept id and values past the high-water: they get
-   *  `stale_revision`. */
-  private load(
+   *  `stale_revision`. Then the replaced document's snapshot goes (#11), unless it is the one
+   *  being recovered. */
+  private async load(
     text: string,
     format: FileFormat,
     path: string | null,
     baseline: string | null,
     identity?: Persisted,
     recovered = false,
-  ): void {
+  ): Promise<void> {
+    const old = this.persisted();
     const mode = getMode(this.editor.getState());
     this.editor.setState(createEditorState(text, mode, this.onDocChanged, identity));
     this.saved = recovered ? null : this.editor.getState().doc;
@@ -230,6 +228,7 @@ export class DocumentController {
     this.path = path;
     this.baseline = baseline;
     this.refreshTitle();
+    if (!recovered || old.id !== identity?.id) await this.release(old.id, old.generation);
   }
 
   private async doConfirmDiscard(): Promise<boolean> {
@@ -252,9 +251,7 @@ export class DocumentController {
       }
       if (this.editor.getState().doc === approved) {
         const { text, format } = decode(loaded.text);
-        const old = this.persisted();
-        this.load(text, format, path, loaded.baseline);
-        await this.release(old.id, old.generation);
+        await this.load(text, format, path, loaded.baseline);
         return;
       }
       // The user typed while the file was loading: ask again, then re-read
@@ -302,7 +299,7 @@ export class DocumentController {
         // the old file.
         if (this.persisted().generation > generation) {
           this.editor.dispatch({ effects: metadataChanged.of(null) });
-          await this.recovery?.flush?.();
+          await this.recovery?.flush();
         }
         return true;
       }
@@ -336,7 +333,6 @@ export class DocumentController {
     }
     const { id, revision, generation } = this.persisted();
     const { text, format } = decode(loaded.text);
-    this.load(text, format, path, loaded.baseline, { id, revision: revision + 1, generation: generation + 1 });
-    await this.release(id, generation);
+    await this.load(text, format, path, loaded.baseline, { id, revision: revision + 1, generation: generation + 1 });
   }
 }

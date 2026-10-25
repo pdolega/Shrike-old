@@ -273,10 +273,13 @@ impl Store {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(fail)?;
         s.version = VERSION;
         s.saved_at = now_ms();
-        let bytes = serde_json::to_vec(&s).map_err(|e| format!("Could not encode recovery snapshot: {e}"))?;
         // NamedTempFile is created 0600; the rename keeps that mode.
         let mut tmp = tempfile::Builder::new().prefix(TEMP_PREFIX).tempfile_in(dir).map_err(fail)?;
-        tmp.write_all(&bytes).map_err(fail)?;
+        // Streamed: no second in-memory copy of the document.
+        let mut w = io::BufWriter::new(tmp.as_file_mut());
+        serde_json::to_writer(&mut w, &s).map_err(|e| format!("Could not encode recovery snapshot: {e}"))?;
+        w.flush().map_err(fail)?;
+        drop(w);
         tmp.as_file().sync_all().map_err(fail)?;
         Ok(Prepared { id: s.id, file, generation: s.generation, epoch, tmp })
     }
@@ -311,15 +314,15 @@ impl Store {
             let prev_file = self.file(&prev)?;
             let e = map.get_mut(&prev).expect("found above");
             e.owned = false;
-            Self::release(e, &prev_file, u64::MAX, true)?;
+            Self::release(e, &prev_file, u64::MAX)?;
         }
         Ok(())
     }
 
-    /// Raise `e`'s high-water to `high_water` and, if `delete`, delete its file if at or below it.
-    fn release(e: &mut Entry, file: &Path, high_water: u64, delete: bool) -> Result<(), String> {
+    /// Raise `e`'s high-water to `high_water` and delete its file if at or below it.
+    fn release(e: &mut Entry, file: &Path, high_water: u64) -> Result<(), String> {
         e.high_water = Some(e.high_water.map_or(high_water, |m| m.max(high_water)));
-        if delete && e.on_disk.is_some_and(|g| g <= high_water) {
+        if e.on_disk.is_some_and(|g| g <= high_water) {
             match fs::remove_file(file) {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -338,7 +341,7 @@ impl Store {
         }
         let file = self.file(id)?;
         let mut map = self.entries();
-        Self::release(Self::entry(&mut map, id, &file), &file, high_water, true)
+        Self::release(Self::entry(&mut map, id, &file), &file, high_water)
     }
 
     /// The page that asked during `epoch` installed the recovered `id` (its Save/Don't Save guard
@@ -369,7 +372,7 @@ impl Store {
         self.closed.store(true, Ordering::SeqCst);
         for (id, e) in map.iter_mut().filter(|(_, e)| e.owned) {
             if let Ok(file) = self.file(id) {
-                let _ = Self::release(e, &file, u64::MAX, true);
+                let _ = Self::release(e, &file, u64::MAX);
             }
         }
     }
@@ -480,7 +483,7 @@ fn resolve(store: &Store, grants: &Grants, s: Snapshot, choice: Choice) -> Resul
     match choice {
         Choice::Recover => {
             if let Some(p) = &s.path {
-                grants.grant_recovered(Path::new(p));
+                grants.grant_exact(Path::new(p));
             }
             Ok(Some(s))
         }
@@ -557,7 +560,7 @@ pub fn store_dir_for<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::prompt::{Dialog, Parent, Shown};
+    use crate::prompt::tests::{Fake, Seen};
     use std::os::unix::fs::MetadataExt;
     use std::sync::Arc;
 
@@ -595,7 +598,7 @@ pub(crate) mod tests {
         Some(serde_json::from_slice(&bytes).unwrap())
     }
 
-    fn files(s: &Store) -> Vec<String> {
+    pub(crate) fn files(s: &Store) -> Vec<String> {
         let mut v: Vec<String> = fs::read_dir(s.dir().unwrap())
             .map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n != LOCK_FILE).collect())
             .unwrap_or_default();
@@ -808,22 +811,11 @@ pub(crate) mod tests {
         assert!(on_disk(&next, ID).is_none());
     }
 
-    /// Ends every dialog with `result`; records (title, buttons).
-    struct Fake(MessageDialogResult, Arc<Mutex<Vec<(String, String)>>>);
-
-    impl Dialog for Fake {
-        fn show(&self, _: &dyn Parent, title: String, _: &str, buttons: MessageButtons) -> Shown {
-            self.1.lock().unwrap().push((title, format!("{buttons:?}")));
-            let r = self.0.clone();
-            Box::pin(async move { r })
-        }
-    }
-
     /// take_recovery through the real IPC table, with the dialog ending in `result`.
-    fn take(dir: &Path, grants: Grants, result: MessageDialogResult) -> (serde_json::Value, Vec<(String, String)>) {
+    fn take(dir: &Path, grants: Grants, result: MessageDialogResult) -> (serde_json::Value, Vec<Seen>) {
         let shown = Arc::new(Mutex::new(Vec::new()));
         let builder = tauri::test::mock_builder()
-            .manage(Dialogs(Box::new(Fake(result, shown.clone()))))
+            .manage(Dialogs(Box::new(Fake { result, shown: shown.clone() })))
             .manage(grants)
             .manage(Store::new(Some(dir.to_path_buf())));
         let got = crate::ipc_test::invoke(builder, "take_recovery", serde_json::json!({})).unwrap();
@@ -1189,7 +1181,7 @@ pub(crate) mod tests {
     fn recovered_path_whose_folder_is_gone_stays_addressable() {
         let g = Grants::default();
         let p = "/no/such/folder/a.md";
-        g.grant_recovered(Path::new(p));
+        g.grant_exact(Path::new(p));
         assert!(g.is_granted(Path::new(p)));
     }
 
