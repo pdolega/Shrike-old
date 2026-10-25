@@ -34,6 +34,7 @@ export class DocumentController {
   private lastTitle = "";
   private queue: Promise<unknown> = Promise.resolve();
   private closing = false;
+  private pending = 0;
 
   constructor(private host: Host, private editor: EditorHandle, private onDocChanged: () => void) {
     this.editor.setState(createEditorState("", "rendered", onDocChanged));
@@ -44,9 +45,15 @@ export class DocumentController {
   /** Run actions one at a time, in call order. After quitting is approved, actions return `idle`. */
   private exclusive<T>(fn: () => Promise<T>, idle: T): Promise<T> {
     const guarded = () => (this.closing ? Promise.resolve(idle) : fn());
-    const run = this.queue.then(guarded, guarded);
+    this.pending++;
+    const run = this.queue.then(guarded, guarded).finally(() => this.pending--);
     this.queue = run.catch(() => undefined);
     return run;
+  }
+
+  /** An action (save guard, dialog, load, save) is running or queued: agent edits must wait. */
+  isBusy(): boolean {
+    return this.pending > 0;
   }
 
   isDirty(): boolean {
@@ -104,6 +111,8 @@ export class DocumentController {
     return true;
   }, true);
 
+  /** New and Open: a fresh state, so a fresh document id (bridge.ts); agents holding the old id
+   *  get `wrong_document`. Reload (#10) must instead pass the kept identity to createEditorState. */
   private load(text: string, format: FileFormat, path: string | null): void {
     const mode = getMode(this.editor.getState());
     this.editor.setState(createEditorState(text, mode, this.onDocChanged));
