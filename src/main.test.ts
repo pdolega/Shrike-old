@@ -15,6 +15,8 @@ const probe = vi.hoisted(() => ({
   recover: vi.fn(async () => (probe.log.push("recover"), false)),
   /** The controller's constructor arguments after `host`. */
   args: [] as unknown[],
+  mcpDeps: undefined as unknown,
+  mcpFails: false,
   viewSetState: vi.fn(() => void probe.log.push("setState")),
   /** #18: the image cache's documentReplaced, and the host main.ts installed. */
   imagesReplaced: vi.fn(() => void probe.log.push("images documentReplaced")),
@@ -41,9 +43,21 @@ vi.mock("@tauri-apps/api/window", () => ({
 vi.mock("@tauri-apps/plugin-dialog", () => ({ message: probe.message }));
 vi.mock("@codemirror/view", () => ({ EditorView: class { focus() {} dispatch = probe.editorDispatch; setState = probe.viewSetState; } }));
 vi.mock("./editor", () => ({ setEditableEffect: { of: vi.fn() }, toggleModeEffect: vi.fn() }));
+vi.mock("./agentMarks", () => ({
+  nextAgentChange: vi.fn(() => (probe.log.push("next agent change"), true)),
+  previousAgentChange: vi.fn(() => (probe.log.push("previous agent change"), true)),
+}));
 vi.mock("./images", () => ({
   imageCache: { documentReplaced: probe.imagesReplaced },
   setImageHost: vi.fn((h: unknown) => void (probe.imageHost = h)),
+}));
+vi.mock("./mcp", () => ({
+  installMcp: vi.fn(async (deps: unknown) => {
+    probe.log.push("installMcp");
+    probe.mcpDeps = deps;
+    if (probe.mcpFails) throw new Error("no listen");
+    return () => {};
+  }),
 }));
 vi.mock("./controller", () => ({
   DocumentController: class {
@@ -175,6 +189,28 @@ test("the controller's recovery hook discards through Rust and flushes the sched
   expect(probe.invoke).toHaveBeenCalledWith("recovery_discard", { id: "d", highWater: 0 });
 });
 
+test("MCP: mcp_ready only after installMcp resolved and the launch file opened, before mark_ready; deps are the view and controller", () => {
+  const install = probe.log.indexOf("installMcp");
+  const ready = probe.log.indexOf("invoke mcp_ready");
+  expect(install).toBeGreaterThanOrEqual(0);
+  expect(ready).toBeGreaterThan(install);
+  // Round 1 (L4): agents never see the throwaway Untitled document while the launch file loads
+  // (Rust answers busy until mcp_ready).
+  expect(probe.log.indexOf("openPath /d/launch.md")).toBeGreaterThanOrEqual(0);
+  expect(install).toBeGreaterThan(probe.log.indexOf("openPath done"));
+  expect(ready).toBeLessThan(probe.log.indexOf("invoke mark_ready"));
+  const deps = probe.mcpDeps as { view: unknown; controller: unknown; compositionEnd: unknown };
+  expect(deps.controller).toBeDefined();
+  expect(deps.view).toBeDefined();
+  expect(typeof deps.compositionEnd).toBe("function");
+});
+
+test("menu: next/previous agent change", () => {
+  probe.listeners.menu({ payload: "next_agent_change" });
+  probe.listeners.menu({ payload: "prev_agent_change" });
+  expect(probe.log.slice(-2)).toEqual(["next agent change", "previous agent change"]);
+});
+
 test("the editor adapter's setState revokes the old document's images first, then installs the state", () => {
   const editor = probe.args[0] as { setState(s: unknown): void };
   probe.log.length = 0;
@@ -182,6 +218,14 @@ test("the editor adapter's setState revokes the old document's images first, the
   editor.setState(s);
   expect(probe.log).toEqual(["images documentReplaced", "setState"]);
   expect(probe.viewSetState).toHaveBeenLastCalledWith(s);
+});
+
+test("MCP: installMcp failing → no mcp_ready, boot still completes", async () => {
+  probe.mcpFails = true;
+  await bootMain();
+  expect(probe.log).toContain("installMcp");
+  expect(probe.invoke).not.toHaveBeenCalledWith("mcp_ready");
+  expect(probe.log).toContain("show");
 });
 
 test("#18: the image host is installed and forwards to load_image / pick_image_folder", async () => {
@@ -197,15 +241,16 @@ describe("#20: a Finder open at launch delivered twice opens once", () => {
   const P = "/d/unreadable.md";
   const opens = (p: string) => probe.log.filter((l) => l === `openPath ${p}`).length;
   const errors = () => probe.message.mock.calls.filter((c) => (c as unknown[])[1] && ((c as unknown[])[1] as { kind: string }).kind === "error").length;
-  const boot = bootMain;
+  const boot = (take: () => Promise<string | null>) => ((probe.mcpFails = false), bootMain(take));
   const finder = (p: string) => probe.listeners["open-path"]({ payload: p });
   beforeAll(() => void probe.openFails.add(P));
   afterAll(() => void probe.openFails.clear());
 
-  test("event before the answer: one open, one error sheet", async () => {
+  test("event before the answer: one open, one error sheet; MCP still waits for it", async () => {
     await boot(async () => (finder(P), P));
     expect(opens(P)).toBe(1);
     expect(errors()).toBe(1);
+    expect(probe.log.indexOf("installMcp")).toBeGreaterThan(probe.log.indexOf("openPath done"));
   });
   test("event before the answer, error already shown when the answer comes: not repeated", async () => {
     await boot(async () => {

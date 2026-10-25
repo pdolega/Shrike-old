@@ -1,6 +1,7 @@
 import type { EditorState, Text, TransactionSpec } from "@codemirror/state";
 import { createEditorState, getMode } from "./editor";
 import { getPersisted, metadataChanged, type Persisted } from "./bridge";
+import { clearAgentMarks, hasAgentMarks, liveMarkIds, marksOfIds, retireAgentMarks } from "./agentMarks";
 import { DEFAULT_FORMAT, decode, encode, type FileFormat } from "./doc";
 import { setDocumentPath } from "./images";
 
@@ -66,6 +67,9 @@ export interface EditorHandle {
   setEditable(on: boolean): void;
 }
 
+/** `openForAgent`'s outcome. */
+export type AgentOpen = "opened" | "already_open" | "busy" | "dirty" | "closing";
+
 export function displayName(path: string | null): string {
   return path ? path.split("/").pop() || path : "Untitled";
 }
@@ -107,6 +111,11 @@ export class DocumentController {
     return this.pending > 0;
   }
 
+  /** Quitting was approved: the editor is frozen. Checked before `isBusy` by every agent op. */
+  isClosing(): boolean {
+    return this.closing;
+  }
+
   isDirty(): boolean {
     const doc = this.editor.getState().doc;
     if (this.saved === null) return true;
@@ -114,12 +123,17 @@ export class DocumentController {
     return doc.length !== this.saved.length || !doc.eq(this.saved);
   }
 
-  title(): string {
-    return displayName(this.path) + (this.isDirty() ? " •" : "");
+  title(dirty = this.isDirty()): string {
+    const marked = hasAgentMarks(this.editor.getState()) ? " — edited by agent" : "";
+    return displayName(this.path) + (dirty ? " •" : "") + marked;
   }
 
+  /** Off the keystroke path (debounced). A document that became clean other than by saving (e.g.
+   *  undone back to the saved text) clears its agent marks; history can still bring them back. */
   refreshTitle(): void {
-    const t = this.title();
+    const dirty = this.isDirty(); // O(n) compare: once (clearing marks doesn't change the text)
+    if (!dirty && hasAgentMarks(this.editor.getState())) this.editor.dispatch({ effects: clearAgentMarks.of(null) });
+    const t = this.title(dirty);
     if (t !== this.lastTitle) {
       this.lastTitle = t;
       this.host.setTitle(t);
@@ -148,6 +162,23 @@ export class DocumentController {
   save = () => this.exclusive(() => this.doSave(), false);
   saveAs = () => this.exclusive(() => this.doSaveAs(), false);
   confirmDiscard = () => this.exclusive(() => this.doConfirmDiscard(), false);
+
+  /** `open_file` from an agent (#9). Fully synchronous: Rust already checked and read the file
+   *  (`text`, `baseline` as `read_file` returns them), so no user action can interleave between
+   *  these checks and the swap. Never raises a Save prompt or an error sheet: a dirty buffer is
+   *  reported, not discarded. */
+  openForAgent(path: string, text: string, baseline: string, deadlineMs: number, now: () => number = Date.now): AgentOpen {
+    if (this.closing) return "closing";
+    if (path === this.path) return "already_open";
+    if (this.isBusy()) return "busy";
+    if (this.isDirty()) return "dirty";
+    if (now() > deadlineMs) return "busy";
+    const decoded = decode(text);
+    const old = this.persisted();
+    this.load(decoded.text, decoded.format, path, baseline);
+    void this.release(old.id, old.generation);
+    return "opened";
+  }
 
   /** Guard, then freeze the editor and call `exit`. If `exit` fails, unfreeze and rethrow.
    *  Resolves true once quitting is approved (exit called, or already called), false if the guard
@@ -294,6 +325,12 @@ export class DocumentController {
         if (written.path !== this.path) this.editor.dispatch({ effects: setDocumentPath.of(written.path) });
         this.path = written.path;
         this.baseline = written.baseline;
+        // The agent text that was written is saved: retire the ranges of the agent edits marked in
+        // the written snapshot (where they are now), so undo/redo across the save never re-marks
+        // that text. Agent text not written (edits undone before, or redone during, the save; a
+        // deleted part restored by undo) stays marked.
+        const saved = marksOfIds(this.editor.getState(), liveMarkIds(state));
+        if (saved.length) this.editor.dispatch({ effects: retireAgentMarks.of(saved) });
         this.refreshTitle();
         // Only now: a failed save keeps the snapshot. Edits typed during the write are at a higher
         // generation, so their snapshot is kept.

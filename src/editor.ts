@@ -7,6 +7,7 @@ import { tags as t } from "@lezer/highlight";
 import { livePreview } from "./livePreview";
 import { documentPath, imagePreview } from "./images";
 import { documentIdentity, getGeneration, type Persisted } from "./bridge";
+import { agentMarksExtension } from "./agentMarks";
 import { hugeParagraph } from "./hugeParagraph";
 
 export type ViewMode = "rendered" | "source";
@@ -58,6 +59,7 @@ export function createEditorState(
     extensions: [
       documentIdentity(identity),
       history(),
+      agentMarksExtension, // after history(): its undo/redo inverts the marks too
       documentPath(path), // #18: outside the mode compartment, so ⌘/ keeps it
       keymap.of(editorKeymap),
       EditorView.lineWrapping,

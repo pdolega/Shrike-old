@@ -2,8 +2,9 @@ import { describe, expect, test, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import type { EditorState, TransactionSpec } from "@codemirror/state";
-import { undo } from "@codemirror/commands";
-import { getIdentity } from "./bridge";
+import { isolateHistory, redo, undo } from "@codemirror/commands";
+import { applyChanges, getIdentity } from "./bridge";
+import { addAgentMarks, hasAgentMarks, markedRanges, nextMarkId } from "./agentMarks";
 import { getDocumentPath } from "./images";
 import { DocumentController, displayName, type ExternalChoice, type Host, type Recovery, type SaveChoice } from "./controller";
 
@@ -624,6 +625,367 @@ test("corpus round-trips byte-identical through decode → editor → encode", a
       expect(files[path] === variant).toBe(true); // avoid printing a 10 MB diff
     }
   }
+});
+
+describe("openForAgent (#9)", () => {
+  const FAR = Number.MAX_SAFE_INTEGER;
+  const deferred = <T,>() => {
+    let resolve!: (v: T) => void;
+    const promise = new Promise<T>((r) => (resolve = r));
+    return { promise, resolve };
+  };
+
+  test("clean and idle → loads (decoded, fresh id), never prompts or shows an error", () => {
+    const { c, host, text, getState } = setup();
+    const before = getIdentity(getState()).id;
+    expect(c.openForAgent("/d/a.md", "﻿a\r\nb", "base#1", FAR)).toBe("opened");
+    expect(text()).toBe("a\nb");
+    expect(c.path).toBe("/d/a.md");
+    expect(c.isDirty()).toBe(false);
+    expect(getIdentity(getState()).id).not.toBe(before);
+    expect(host.askSaveChanges).not.toHaveBeenCalled();
+    expect(host.showError).not.toHaveBeenCalled();
+  });
+
+  test("the baseline passed in guards the next save (#10)", async () => {
+    const { c, files, external } = setup({ files: { "/d/a.md": "A" } });
+    external("/d/a.md", "A"); // the file as Rust read it
+    c.openForAgent("/d/a.md", "A", "/d/a.md#1", FAR);
+    external("/d/a.md", "changed elsewhere");
+    expect(await c.save()).toBe(false);
+    expect(files["/d/a.md"]).toBe("changed elsewhere");
+  });
+
+  test("same path (even dirty) → already_open, nothing reloaded", async () => {
+    const { c, type, text } = setup({ files: { "/d/a.md": "A" } });
+    await c.openPath("/d/a.md");
+    type("!");
+    expect(c.openForAgent("/d/a.md", "other", "b", FAR)).toBe("already_open");
+    expect(text()).toBe("A!");
+  });
+
+  test("dirty, other path → dirty; never a Save prompt", () => {
+    const { c, host, type, text } = setup();
+    type("unsaved");
+    expect(c.openForAgent("/d/b.md", "B", "b", FAR)).toBe("dirty");
+    expect(text()).toBe("unsaved");
+    expect(host.askSaveChanges).not.toHaveBeenCalled();
+  });
+
+  test("Save As dialog pending → busy; after it saves onto that path → already_open, the stale text never loads", async () => {
+    const { c, host, type, text } = setup();
+    type("mine");
+    const picked = deferred<string | null>();
+    host.pickSavePath = vi.fn(() => picked.promise);
+    const saving = c.saveAs();
+    await Promise.resolve();
+    expect(c.openForAgent("/d/b.md", "stale", "b", FAR)).toBe("busy");
+    picked.resolve("/d/b.md");
+    expect(await saving).toBe(true);
+    expect(c.openForAgent("/d/b.md", "stale", "b", FAR)).toBe("already_open");
+    expect(text()).toBe("mine");
+  });
+
+  test("Open dialog or save in flight → busy, nothing loaded", async () => {
+    const { c, host } = setup({ files: { "/d/a.md": "A" } });
+    const picked = deferred<string | null>();
+    host.pickOpenPath = vi.fn(() => picked.promise);
+    const opening = c.open();
+    await Promise.resolve();
+    expect(c.openForAgent("/d/b.md", "B", "b", FAR)).toBe("busy");
+    picked.resolve(null);
+    await opening;
+    expect(c.path).toBeNull();
+  });
+
+  test("deadline passed → busy, old document kept", () => {
+    const { c, text } = setup();
+    expect(c.openForAgent("/d/b.md", "B", "b", 100, () => 101)).toBe("busy");
+    expect(text()).toBe("");
+    expect(c.openForAgent("/d/b.md", "B", "b", 100, () => 100)).toBe("opened");
+  });
+
+  test("quit approved → closing (before busy and path checks)", async () => {
+    const { c } = setup();
+    await c.closeAndQuit(async () => {});
+    expect(c.openForAgent("/d/b.md", "B", "b", FAR)).toBe("closing");
+    expect(c.openForAgent(c.path as never, "B", "b", FAR)).toBe("closing");
+  });
+});
+
+describe("agent marks in the title (#9)", () => {
+  function agentEdit(ctx: ReturnType<typeof setup>, from: number, to: number, insert: string) {
+    const target = { get state() { return ctx.getState(); }, dispatch: (spec: TransactionSpec) => ctx.setState(ctx.getState().update(spec).state), isBusy: () => false };
+    const { id, revision } = getIdentity(ctx.getState());
+    const r = applyChanges(target, id, revision, [{ from, to, insert }], [addAgentMarks.of({ id: nextMarkId(), ranges: [{ from, to: from + insert.length, kind: "text" }] })]);
+    expect(r.ok).toBe(true);
+  }
+
+
+  test("V-01: undo restores an unsaved interior portion after a partial save", async () => {
+    const ctx = setup();
+    agentEdit(ctx, 0, 0, "ABC");
+    ctx.setState(ctx.getState().update({ changes: { from: 1, to: 2 }, userEvent: "delete", annotations: isolateHistory.of("full") }).state);
+    expect(await ctx.c.save()).toBe(true);
+    expect(ctx.files["/tmp/new.md"]).toBe("AC");
+    let s = ctx.getState();
+    undo({ state: s, dispatch: tr => (s = tr.state) });
+    ctx.setState(s);
+    expect(ctx.text()).toBe("ABC");
+    expect(ctx.c.isDirty()).toBe(true);
+    expect(markedRanges(ctx.getState()).map(r => ctx.getState().sliceDoc(r.from, r.to))).toEqual(["B"]);
+  });
+
+  test("R3: redo after saving an undone agent edit remains marked", async () => {
+    const ctx = setup();
+    const { c, files, getState, setState, type } = ctx;
+    type("base ");
+    agentEdit(ctx, 5, 5, "agent");
+    let s = getState();
+    undo({ state: s, dispatch: (tr) => (s = tr.state) });
+    setState(s);
+    expect(await c.save()).toBe(true);
+    expect(files["/tmp/new.md"]).toBe("base ");
+    s = getState();
+    redo({ state: s, dispatch: (tr) => (s = tr.state) });
+    setState(s);
+    expect(ctx.text()).toBe("base agent");
+    expect(c.isDirty()).toBe(true);
+    expect(hasAgentMarks(getState())).toBe(true);
+    expect(c.title()).toBe("new.md • — edited by agent");
+  });
+
+
+  test("R3: equal-length redo during save preserves unsaved marks", async () => {
+    let ctx!: ReturnType<typeof setup>;
+    ctx = setup({ duringWrite: () => {
+      let s = ctx.getState();
+      redo({ state: s, dispatch: (tr) => (s = tr.state) });
+      ctx.setState(s);
+    } });
+    ctx.type("old");
+    agentEdit(ctx, 0, 3, "new");
+    let s = ctx.getState();
+    undo({ state: s, dispatch: (tr) => (s = tr.state) });
+    ctx.setState(s);
+    expect(await ctx.c.save()).toBe(true);
+    expect(ctx.files["/tmp/new.md"]).toBe("old");
+    expect(ctx.text()).toBe("new");
+    expect(ctx.c.isDirty()).toBe(true);
+    expect(hasAgentMarks(ctx.getState())).toBe(true);
+  });
+
+
+  test("R4: undo restores an unsaved portion of a partly saved agent edit", async () => {
+    const ctx = setup();
+    agentEdit(ctx, 0, 0, "ABC");
+    ctx.setState(ctx.getState().update({ changes: { from: 2, to: 3, insert: "" }, userEvent: "delete" }).state);
+    expect(ctx.text()).toBe("AB");
+    expect(await ctx.c.save()).toBe(true);
+    expect(ctx.files["/tmp/new.md"]).toBe("AB");
+    let s = ctx.getState();
+    undo({ state: s, dispatch: (tr) => (s = tr.state) });
+    ctx.setState(s);
+    expect(ctx.text()).toBe("ABC");
+    expect(ctx.c.isDirty()).toBe(true);
+    expect(hasAgentMarks(ctx.getState())).toBe(true);
+    expect(ctx.c.title()).toBe("new.md • — edited by agent");
+  });
+
+  test("lens R4-01: a two-range agent edit, one range deleted before the save, comes back marked on undo", async () => {
+    const ctx = setup();
+    ctx.type("aaa bbb");
+    const target = { get state() { return ctx.getState(); }, dispatch: (spec: TransactionSpec) => ctx.setState(ctx.getState().update(spec).state), isBusy: () => false };
+    const { id, revision } = getIdentity(ctx.getState());
+    const r = applyChanges(target, id, revision, [{ from: 0, to: 3, insert: "AAA" }, { from: 4, to: 7, insert: "BBB" }],
+      [addAgentMarks.of({ id: nextMarkId(), ranges: [{ from: 0, to: 3, kind: "text" }, { from: 4, to: 7, kind: "text" }] })]);
+    expect(r.ok).toBe(true);
+    ctx.setState(ctx.getState().update({ changes: { from: 0, to: 3, insert: "" }, userEvent: "delete" }).state);
+    expect(await ctx.c.save()).toBe(true);
+    expect(ctx.files["/tmp/new.md"]).toBe(" BBB");
+    let s = ctx.getState();
+    undo({ state: s, dispatch: (tr) => (s = tr.state) });
+    ctx.setState(s);
+    expect(ctx.text()).toBe("AAA BBB");
+    expect(markedRanges(ctx.getState()).map((m) => ctx.getState().sliceDoc(m.from, m.to))).toEqual(["AAA"]);
+    expect(ctx.c.title()).toBe("new.md • — edited by agent");
+  });
+
+  test("R4 guard: saved agent text deleted, then undone (and redone/undone again), is never re-marked", async () => {
+    const ctx = setup();
+    ctx.type("x ");
+    agentEdit(ctx, 2, 2, "ABC");
+    expect(await ctx.c.save()).toBe(true);
+    ctx.setState(ctx.getState().update({ changes: { from: 2, to: 5, insert: "" }, userEvent: "delete" }).state);
+    const step = (cmd: typeof undo) => {
+      let s = ctx.getState();
+      cmd({ state: s, dispatch: (tr) => (s = tr.state) });
+      ctx.setState(s);
+    };
+    step(undo);
+    expect(ctx.text()).toBe("x ABC");
+    expect(hasAgentMarks(ctx.getState())).toBe(false);
+    step(redo);
+    step(undo);
+    expect(hasAgentMarks(ctx.getState())).toBe(false);
+    // Undo the agent edit itself across the save, then redo it: saved text, never re-marked.
+    step(undo);
+    expect(ctx.text()).toBe("x ");
+    step(redo);
+    expect(ctx.text()).toBe("x ABC");
+    expect(hasAgentMarks(ctx.getState())).toBe(false);
+  });
+
+  test("R4 guard: deleted-then-restored saved agent text stays unmarked when older history replays its mark", async () => {
+    const ctx = setup();
+    agentEdit(ctx, 0, 0, "ABC");
+    ctx.type("x"); // touches the mark: its undo event carries setAgentMarks(ABC)
+    expect(await ctx.c.save()).toBe(true);
+    ctx.setState(ctx.getState().update({ changes: { from: 0, to: 3, insert: "" }, userEvent: "delete", annotations: isolateHistory.of("full") }).state);
+    const step = () => {
+      let s = ctx.getState();
+      undo({ state: s, dispatch: (tr) => (s = tr.state) });
+      ctx.setState(s);
+    };
+    step(); // the deletion: ABC back
+    step(); // the typed x: replays the agent mark for ABC
+    expect(ctx.text()).toBe("ABC");
+    expect(hasAgentMarks(ctx.getState())).toBe(false);
+  });
+
+  test("R4 guard: retirement uses where the saved marks are now (typing during the write shifted them)", async () => {
+    let ctx!: ReturnType<typeof setup>;
+    ctx = setup({ duringWrite: () => ctx.setState(ctx.getState().update({ changes: { from: 0, insert: "zz" }, userEvent: "input.type" }).state) });
+    agentEdit(ctx, 0, 0, "ABC");
+    expect(await ctx.c.save()).toBe(true);
+    expect(ctx.text()).toBe("zzABC");
+    expect(markedRanges(ctx.getState())).toEqual([]);
+  });
+
+  test("verification: retiring one edit never hides another id's mark inside its text (redone during the write)", async () => {
+    let ctx!: ReturnType<typeof setup>;
+    ctx = setup({ duringWrite: () => {
+      let s = ctx.getState();
+      redo({ state: s, dispatch: (tr) => (s = tr.state) });
+      ctx.setState(s);
+    } });
+    agentEdit(ctx, 0, 0, "ABC");
+    agentEdit(ctx, 1, 2, "X");
+    let s = ctx.getState();
+    undo({ state: s, dispatch: (tr) => (s = tr.state) });
+    ctx.setState(s);
+    expect(ctx.text()).toBe("ABC");
+    expect(await ctx.c.save()).toBe(true);
+    expect(ctx.files["/tmp/new.md"]).toBe("ABC");
+    expect(ctx.text()).toBe("AXC");
+    expect(markedRanges(ctx.getState()).map((r) => ctx.getState().sliceDoc(r.from, r.to))).toEqual(["X"]);
+    expect(ctx.c.title()).toBe("new.md • — edited by agent");
+  });
+
+  test("R4: retiring a saved id preserves another id redone during the write", async () => {
+    let ctx!: ReturnType<typeof setup>;
+    ctx = setup({ duringWrite: () => {
+      let s = ctx.getState();
+      redo({ state: s, dispatch: (tr) => (s = tr.state) });
+      ctx.setState(s);
+    } });
+    agentEdit(ctx, 0, 0, "ABC");
+    agentEdit(ctx, 3, 3, "DEF");
+    let s = ctx.getState();
+    undo({ state: s, dispatch: (tr) => (s = tr.state) });
+    ctx.setState(s);
+    expect(ctx.text()).toBe("ABC");
+    expect(await ctx.c.save()).toBe(true);
+    expect(ctx.files["/tmp/new.md"]).toBe("ABC");
+    expect(ctx.text()).toBe("ABCDEF");
+    expect(hasAgentMarks(ctx.getState())).toBe(true);
+    expect(ctx.c.title()).toBe("new.md • — edited by agent");
+  });
+
+
+  test("R4: consecutive saves remember both previously retired ids", async () => {
+    const ctx = setup();
+    agentEdit(ctx, 0, 0, "A");
+    ctx.type("x");
+    expect(await ctx.c.save()).toBe(true);
+    agentEdit(ctx, 2, 2, "B");
+    expect(await ctx.c.save()).toBe(true);
+    let s = ctx.getState();
+    undo({ state: s, dispatch: (tr) => (s = tr.state) });
+    undo({ state: s, dispatch: (tr) => (s = tr.state) });
+    ctx.setState(s);
+    expect(ctx.text()).toBe("A");
+    expect(ctx.c.isDirty()).toBe(true);
+    expect(hasAgentMarks(ctx.getState())).toBe(false);
+  });
+
+  test("marker while marks exist; save clears and retires them", async () => {
+    const ctx = setup();
+    const { c, getState, setState } = ctx;
+    agentEdit(ctx, 0, 0, "agent");
+    expect(c.title()).toBe("Untitled • — edited by agent");
+    expect(await c.save()).toBe(true);
+    expect(c.title()).toBe("new.md");
+    // Undo across the save never re-marks.
+    let s = getState();
+    undo({ state: s, dispatch: (tr) => (s = tr.state) });
+    redo({ state: s, dispatch: (tr) => (s = tr.state) });
+    setState(s);
+    expect(hasAgentMarks(getState())).toBe(false);
+  });
+
+  test("round 2 (Lens-1): a save that didn't write the agent text retires nothing", async () => {
+    let ctx!: ReturnType<typeof setup>;
+    // Redo the agent edit while the (undone) text is being written.
+    ctx = setup({
+      duringWrite: () => {
+        let s = ctx.getState();
+        redo({ state: s, dispatch: (tr) => (s = tr.state) });
+        ctx.setState(s);
+      },
+    });
+    const { c, files, getState, setState, type } = ctx;
+    type("base ");
+    agentEdit(ctx, 5, 5, "agent");
+    let s = getState();
+    undo({ state: s, dispatch: (tr) => (s = tr.state) });
+    setState(s);
+    expect(await c.save()).toBe(true);
+    expect(files["/tmp/new.md"]).toBe("base ");
+    expect(ctx.text()).toBe("base agent");
+    expect(hasAgentMarks(getState())).toBe(true);
+    expect(c.title()).toBe("new.md • — edited by agent");
+  });
+
+  test("undo back to clean clears the marks (refreshTitle), redo brings them back", () => {
+    const ctx = setup();
+    const { c, getState, setState } = ctx;
+    agentEdit(ctx, 0, 0, "bar");
+    let s = getState();
+    undo({ state: s, dispatch: (tr) => (s = tr.state) });
+    setState(s);
+    c.refreshTitle();
+    expect(c.title()).toBe("Untitled");
+    s = getState();
+    redo({ state: s, dispatch: (tr) => (s = tr.state) });
+    setState(s);
+    expect(c.title()).toBe("Untitled • — edited by agent");
+  });
+
+  test("replacement undone on a still-dirty doc: marker gone; redo: back", () => {
+    const ctx = setup();
+    const { c, type, getState, setState } = ctx;
+    type("old text");
+    agentEdit(ctx, 0, 3, "new");
+    expect(c.title()).toBe("Untitled • — edited by agent");
+    let s = getState();
+    undo({ state: s, dispatch: (tr) => (s = tr.state) });
+    setState(s);
+    expect(c.title()).toBe("Untitled •");
+    redo({ state: s, dispatch: (tr) => (s = tr.state) });
+    setState(s);
+    expect(c.title()).toBe("Untitled • — edited by agent");
+  });
 });
 
 describe("#18 document path for images", () => {

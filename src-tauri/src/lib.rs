@@ -1,5 +1,6 @@
 mod fdcheck;
 mod files;
+pub mod mcp;
 mod grants;
 mod images;
 mod menu;
@@ -8,7 +9,7 @@ mod recovery;
 mod terminate;
 mod umask;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tauri::ipc::Invoke;
 use tauri::{Emitter, Manager, RunEvent, Runtime};
@@ -69,6 +70,10 @@ fn page_load<R: Runtime, M: Manager<R>>(m: &M, event: tauri::webview::PageLoadEv
     if let Some(store) = m.try_state::<recovery::Store>() {
         store.page_loaded();
     }
+    // The new page has no MCP handler until it calls mcp_ready (pending requests time out).
+    if let Some(frontend) = m.try_state::<Arc<mcp::frontend::Frontend>>() {
+        frontend.set_ready(false);
+    }
 }
 
 /// Prints launch-to-editable time when SHRIKE_TIMING is set (one call at boot; never on keystrokes).
@@ -111,6 +116,8 @@ commands![
     quit_cancelled,
     quit_guard_ready,
     mark_ready,
+    mcp::frontend::mcp_reply,
+    mcp::frontend::mcp_ready,
 ];
 
 /// The app's managed state (all but [`NativeHandle`], which needs the built app). Shared with a
@@ -149,6 +156,13 @@ pub fn run() {
 
     app.manage(NativeHandle(Box::new(terminate::AppNative::new(app.handle().clone()))));
     app.manage(recovery::Store::new(recovery::store_dir_for(app.handle())));
+    let frontend = Arc::new(mcp::frontend::Frontend::new(Box::new(mcp::frontend::TauriWebview(app.handle().clone()))));
+    app.manage(frontend.clone());
+    // MCP endpoint (#9): bound here, before the event loop runs any webview command (the bind's
+    // temporary umask can't affect a save); holds the single-instance lock while the app runs.
+    if let Some(endpoint) = mcp::app::start(app.handle(), frontend) {
+        app.manage(endpoint);
+    }
     #[cfg(target_os = "macos")]
     {
         let handle = app.handle().clone();
@@ -308,6 +322,37 @@ mod tests {
         assert_eq!(ipc_test::invoke(app(), "mark_ready", serde_json::json!({})).unwrap(), serde_json::Value::Null);
         let err = ipc_test::invoke(app(), "no_such_command", serde_json::json!({})).unwrap_err().to_string();
         assert!(err.contains("not found"), "{err}");
+    }
+
+    /// mcp_ready / mcp_reply through the real table, against the managed `Arc<Frontend>`.
+    #[test]
+    fn mcp_commands_reach_the_frontend() {
+        struct Sent(std::sync::Mutex<Vec<serde_json::Value>>);
+        impl mcp::frontend::Webview for Arc<Sent> {
+            fn send(&self, request: serde_json::Value) -> Result<(), String> {
+                self.0.lock().unwrap().push(request);
+                Ok(())
+            }
+        }
+        let sent = Arc::new(Sent(Mutex::default()));
+        let frontend = Arc::new(mcp::frontend::Frontend::new(Box::new(sent.clone())));
+        let app = || mock_builder().manage(frontend.clone());
+        assert_eq!(ipc_test::invoke(app(), "mcp_ready", serde_json::json!({})).unwrap(), serde_json::Value::Null);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let f = frontend.clone();
+        let call = rt.spawn(async move { f.request(mcp::endpoint::Op::GetDocument, serde_json::json!({})).await });
+        while sent.0.lock().unwrap().is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let req_id = sent.0.lock().unwrap()[0]["reqId"].clone();
+        let reply = serde_json::json!({ "reqId": req_id, "reply": { "ok": true, "value": { "x": 1 } } });
+        assert_eq!(ipc_test::invoke(app(), "mcp_reply", reply).unwrap(), serde_json::Value::Null);
+        assert_eq!(rt.block_on(call).unwrap().unwrap(), serde_json::json!({ "x": 1 }));
+        // A page starting to load drops readiness until the new page calls mcp_ready.
+        let built = app().build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+        page_load(&built, tauri::webview::PageLoadEvent::Started);
+        let e = rt.block_on(frontend.request(mcp::endpoint::Op::GetDocument, serde_json::json!({}))).unwrap_err();
+        assert_eq!(e.code, mcp::types::ErrorCode::Busy);
     }
 
     #[test]

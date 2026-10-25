@@ -219,7 +219,8 @@ pub async fn write_file<R: Runtime>(
     .map_err(|e| format!("Could not save file: {e}"))?
 }
 
-const MD_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "txt"];
+/// The extensions Shrike opens (Open/Save panels; MCP `open_file`).
+pub(crate) const MD_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "txt"];
 
 /// Grant the path the user picked; returns its canonical form, or None if they cancelled.
 fn grant_picked(grants: &Grants, picked: Option<FilePath>) -> Result<Option<String>, String> {
