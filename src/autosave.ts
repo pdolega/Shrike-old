@@ -17,8 +17,8 @@ export interface Snapshotted {
   snapshot(): Snapshot;
 }
 
-/** Leaves room for a slow write within the 5 s promise. */
-export const SNAPSHOT_INTERVAL_MS = 2000;
+/** At most this much typing is lost on a crash. */
+export const SNAPSHOT_INTERVAL_MS = 15000;
 
 /** Snapshots the dirty document for crash recovery (#11), at most `interval` after a change. */
 export class Autosave {

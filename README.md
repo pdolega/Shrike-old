@@ -21,7 +21,7 @@ AI-oriented markdown editor for Mac. POC stage.
 ## Notes
 
 - Files with mixed line endings are normalized to their dominant ending on save.
-- Crash recovery: while a document has unsaved changes, a snapshot is written at least every 2 s (typing included) to `~/Library/Application Support/dev.shrike.app/recovery/` (never next to your file). After a crash or forced quit, the next launch offers to recover it; recovered text stays unsaved until you save or discard it, and saving still checks whether the file changed on disk meanwhile. Recovery is not autosave: your file is only written when you save. Agent-edit highlights are not restored.
+- Crash recovery: while a document has unsaved changes, a snapshot is written at least every 15 s (typing included) to `~/Library/Application Support/dev.shrike.app/recovery/` (never next to your file). After a crash or forced quit, the next launch offers to recover it; recovered text stays unsaved until you save or discard it, and saving still checks whether the file changed on disk meanwhile. Recovery is not autosave: your file is only written when you save. Agent-edit highlights are not restored.
 - Launch-to-editable (includes file load; release build, `SHRIKE_TIMING=1`, Apple M5 Pro per `sysctl machdep.cpu.brand_string`; warm runs, not cold-cache): median 400 ms small.md (2.4 KB, 5 runs), median 465 ms large.md (10 MB, 3 runs); bundle 4.3 MB.
 - Known limitations:
   - Saving replaces the file atomically, so only the permission mode is preserved (owner/group/xattrs/Finder tags and hard links are not).

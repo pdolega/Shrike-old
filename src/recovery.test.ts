@@ -158,14 +158,15 @@ afterEach(() => void vi.useRealTimers());
 const onDisk = (disk: Disk) => [...disk.snapshots.values()].map((s) => s.text);
 
 describe("scheduler", () => {
-  test("continuous typing, then forced termination: snapshots at least every 5 s; relaunch restores the last", async () => {
+  test("continuous typing, then forced termination: snapshots at least every interval; relaunch restores the last", async () => {
     const disk = new Disk();
     const run = launch(disk);
     const written: number[] = [];
     let typed = "";
     const start = Date.now();
-    for (let i = 0; i < 120; i++) {
-      // a keystroke every 100 ms for 12 s
+    const keys = (6 * SNAPSHOT_INTERVAL_MS) / 100;
+    for (let i = 0; i < keys; i++) {
+      // a keystroke every 100 ms for 6 intervals
       const ch = String.fromCharCode(97 + (i % 26));
       run.type(ch);
       typed += ch;
@@ -176,11 +177,11 @@ describe("scheduler", () => {
     }
     expect(written.length).toBeGreaterThanOrEqual(3);
     const gaps = written.map((t, i) => t - (i ? written[i - 1] : 0));
-    expect(Math.max(...gaps, 12000 - written.at(-1)!)).toBeLessThanOrEqual(5000);
-    // Killed here (no quit). The last snapshot is a prefix of what was typed, missing ≤ 5 s of it.
+    expect(Math.max(...gaps, keys * 100 - written.at(-1)!)).toBeLessThanOrEqual(SNAPSHOT_INTERVAL_MS + 100);
+    // Killed here (no quit). The last snapshot is a prefix of what was typed, missing ≤ one interval of it.
     const saved = onDisk(disk)[0];
     expect(typed.startsWith(saved)).toBe(true);
-    expect(typed.length - saved.length).toBeLessThanOrEqual(50);
+    expect(typed.length - saved.length).toBeLessThanOrEqual(SNAPSHOT_INTERVAL_MS / 100 + 1);
     const lost = run.getState();
 
     const next = launch(disk);
@@ -206,7 +207,7 @@ describe("scheduler", () => {
     disk.files["/a.md"] = "A";
     const run = launch(disk);
     await run.c.openPath("/a.md");
-    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(2 * SNAPSHOT_INTERVAL_MS);
     expect(disk.snapshots.size).toBe(0);
   });
 
@@ -317,7 +318,7 @@ describe("save", () => {
     await run.tick();
     expect(await run.c.save()).toBe(true);
     expect(disk.snapshots.size).toBe(0);
-    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(2 * SNAPSHOT_INTERVAL_MS);
     expect(disk.snapshots.size).toBe(0);
   });
 });
@@ -460,7 +461,7 @@ describe("recovery", () => {
     expect(getPersisted(next.getState())).toEqual(lost);
     expect(next.c.isDirty()).toBe(true);
     expect(next.c.title()).toBe("a.md •");
-    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(2 * SNAPSHOT_INTERVAL_MS);
     expect(onDisk(disk)).toEqual(["Ax"]); // no became-clean delete
     expect(await next.c.save()).toBe(true);
     expect(disk.files["/a.md"]).toBe("Ax");
@@ -659,7 +660,7 @@ describe("round 1 regressions", () => {
       run.type("draft");
       await run.tick();
       expect(commit).toHaveBeenCalledOnce();
-      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(2 * SNAPSHOT_INTERVAL_MS);
       await run.autosave.idle();
       expect(onDisk(disk)).toEqual(["draft"]);
     } finally { error.mockRestore(); }
