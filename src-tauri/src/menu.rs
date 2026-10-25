@@ -41,6 +41,9 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .separator()
         .item(&item(app, "alternatives", "Alternatives…", "CmdOrCtrl+Alt+A")?)
         .item(&item(app, "inline_assist", "Inline Assist…", "CmdOrCtrl+K")?)
+        .separator()
+        // ⇧⌘D, not ⌥⌘D: that is macOS's global Show/Hide Dock (dim spec).
+        .item(&item(app, "dim", "Dim", "CmdOrCtrl+Shift+D")?)
         .build()?;
     let view = SubmenuBuilder::new(app, "View")
         .item(&item(app, "toggle_view", "Toggle Source View", "CmdOrCtrl+/")?)
@@ -93,6 +96,7 @@ mod tests {
         for call in [
             r#"item(app, "alternatives", "Alternatives…", "CmdOrCtrl+Alt+A")"#,
             r#"item(app, "inline_assist", "Inline Assist…", "CmdOrCtrl+K")"#,
+            r#"item(app, "dim", "Dim", "CmdOrCtrl+Shift+D")"#,
         ] {
             assert!(src.contains(call), "{call} not in menu::build");
         }

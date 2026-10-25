@@ -225,16 +225,30 @@ describe("values", () => {
     expect(parseEntries([e("first"), e("second")], 0)).toEqual([e("second")]);
   });
 
-  test("entriesFromDisk installs only a loaded sidecar", () => {
+  test("entriesFromDisk installs a loaded sidecar; a stale one only through a restorer (#16)", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const entries = [{ id: "e", kind: KIND, v: 1, from: 0, to: 2, data: null }];
-    expect(entriesFromDisk(undefined, 5)).toEqual([]);
-    expect(entriesFromDisk({ status: "none" }, 5)).toEqual([]);
-    expect(entriesFromDisk({ status: "loaded", entries }, 5)).toEqual(entries);
-    expect(entriesFromDisk({ status: "stale" }, 5)).toEqual([]);
-    expect(entriesFromDisk({ status: "unreadable", reason: "bad" }, 5)).toEqual([]);
-    expect(entriesFromDisk({ status: "newer", version: 2 }, 5)).toEqual([]);
+    const none = { entries: [], dropped: {} };
+    expect(entriesFromDisk(undefined, "hello")).toEqual(none);
+    expect(entriesFromDisk({ status: "none" }, "hello")).toEqual(none);
+    expect(entriesFromDisk({ status: "loaded", entries }, "hello")).toEqual({ entries, dropped: {} });
+    expect(entriesFromDisk({ status: "stale", entries }, "hello")).toEqual(none);
+    expect(entriesFromDisk({ status: "unreadable", reason: "bad" }, "hello")).toEqual(none);
+    expect(entriesFromDisk({ status: "newer", version: 2 }, "hello")).toEqual(none);
     expect(warn).toHaveBeenCalledTimes(3);
+    // A restorer gets its kind (that version only), offsets unchecked, loaded or stale; the rest of
+    // a stale sidecar is dropped, of a loaded one kept (in range).
+    const mine = { id: "m", kind: "mine", v: 1, from: 40, to: 50, data: null };
+    const otherV = { ...mine, id: "m2", v: 2, from: 0, to: 1 };
+    const restore = vi.fn((es: readonly SidecarEntry[]) => ({ kept: es.map((e) => ({ ...e, from: 1, to: 3 })), dropped: [es[0]] }));
+    const restorer = { kind: "mine", v: 1, restore };
+    const raw = [...entries, mine, otherV];
+    expect(entriesFromDisk({ status: "stale", entries: raw }, "hello", [restorer])).toEqual({ entries: [{ ...mine, from: 1, to: 3 }], dropped: { mine: [mine] } });
+    expect(restore).toHaveBeenLastCalledWith([mine], "hello");
+    expect(entriesFromDisk({ status: "loaded", entries: raw }, "hello", [restorer]).entries).toEqual([{ ...mine, from: 1, to: 3 }, ...entries, otherV]);
+    // A restorer's out-of-range result is still refused.
+    restore.mockReturnValueOnce({ kept: [{ ...mine, from: 4, to: 9 }], dropped: [] });
+    expect(entriesFromDisk({ status: "stale", entries: [mine] }, "hello", [restorer]).entries).toEqual([]);
     warn.mockRestore();
   });
 

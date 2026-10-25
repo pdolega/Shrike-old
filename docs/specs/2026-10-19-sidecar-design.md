@@ -37,28 +37,35 @@ layer only; no consumer exists yet.
   entry of a kind or version this build has no consumer for is kept and written back verbatim.
 - File `version`: 1. Bumped only for envelope changes.
 
-Read outcomes (Rust `SidecarRead`, the frontend installs only `loaded`):
+Read outcomes (Rust `SidecarRead`; the frontend installs `loaded`, and from `stale` only what a
+kind's restorer re-anchors):
 
 | On disk | Status | Editor | Next save |
 |---|---|---|---|
 | no file | `none` | no entries | writes one only if entries exist |
 | v1, hash matches | `loaded` | entries (structurally invalid ones dropped) | rewritten / removed to match state |
-| v1, hash differs (markdown edited elsewhere) | `stale` | no entries | rewritten / removed to match state |
+| v1, hash differs (markdown edited elsewhere) | `stale` (carries the entries) | only kinds that re-anchor by content (#16 dim); the rest dropped | rewritten / removed to match state |
 | bad JSON, wrong shape (incl. missing/malformed `textHash`), too large, symlink, not a file | `unreadable` | no entries | **left untouched**; saving non-empty state fails |
 | `version` > 1 | `newer` | no entries | **left untouched**; saving non-empty state fails |
 
-Ruling: stale entries are dropped rather than re-anchored — offsets into changed text would point
-at the wrong words; re-anchoring needs a diff (out of scope) — cost if wrong: alternatives/dims
-are lost after a typo fix in another editor (#14 may add re-anchoring).
+Ruling (revised by #16, docs/specs/2026-10-19-dim-design.md): a stale sidecar's entries are
+delivered (`{ status: "stale", entries }`) and the frontend's `entriesFromDisk` hands the kinds
+with a `Restorer` (dim v1: placed by its stored text) to it, on `loaded` reads too; every other
+stale entry is dropped as before — offsets into changed text would point at the wrong words.
+Alternatives (#14) store the original, not the covered text, so they can't re-anchor and are
+still lost after an edit in another editor. Nothing else changes: a stale sidecar is still
+replaced/removed only by a save, and unreadable/newer ones are never touched.
 Ruling: an unreadable or newer sidecar is never overwritten or deleted. With no entries the save
 just leaves it; with entries the save writes the text, reports "sidecar not saved" and stays
 dirty — the user moves the file aside. Cost if wrong: a garbage sidecar blocks saving sidecar
 state until removed by hand (never silent data loss).
 Ruling: no sidecar while state is empty; on save with empty state an existing v1 sidecar
-(`loaded`/`stale`) is removed — unless it is read-only: it is never removed. Stale (ignored on
-load): left, no error. Loaded (its entries would come back for this very text): the save fails
-with "Sidecar not saved" and stays dirty, like replacing a read-only sidecar. Cost if wrong: a
-read-only stale sidecar lingers (harmless, ignored).
+(`loaded`/`stale`) is removed — unless it is read-only: it is never removed, and the save fails
+with "Sidecar not saved" and stays dirty, like replacing a read-only sidecar: a loaded one's
+entries would come back for this very text, a stale one's dims re-anchor on load (#16 round 1;
+before #16 a read-only stale sidecar was ignored on load and left without an error). Cost if
+wrong: a read-only stale sidecar whose entries would not come back (only kinds that can't
+re-anchor, or dims whose text is gone) also blocks an empty-state save until moved aside.
 Ruling: a save whose entries equal what a loaded sidecar already holds for the same text writes
 nothing (no rewrite) — a no-op Cmd-S must not fail on a read-only sidecar. "Equal" is the
 editor's dirty rule: by id, order-independent, over what a load yields (absent data = null,
@@ -108,7 +115,11 @@ Dirty = text differs from the saved text **or** entries differ from the saved en
 value, id-keyed, order-independent). Ruling: value comparison, not a counter — undo back to the
 saved state must read clean and redo dirty, which a monotonic generation can't express; the
 generation orders snapshots only. After a sidecar write failure the saved entries are "unknown":
-dirty until a save writes the sidecar.
+dirty until a save writes the sidecar. A load's saved entries are the entries as installed, including
+dims (#16) re-anchored or dropped by the load: a restore is not an edit, so the document opens clean
+and the next save writes the restored entries (#16 round 3; round 2's dirty-on-load was reverted —
+it locked agents out of `open_file` and prompted to rewrite unedited files). #16's drop notice is
+shown at most once per session per (path, dropped dims).
 
 ## Save ordering and failure
 

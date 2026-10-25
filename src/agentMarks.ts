@@ -195,7 +195,7 @@ export function hasAgentMarks(state: EditorState): boolean {
 }
 
 /** Position order: by `from`, then `to` (a ⌫ point before text starting at the same place). */
-const cmp = (a: { from: number; to: number }, b: { from: number; to: number }) => a.from - b.from || a.to - b.to;
+export const cmp = (a: { from: number; to: number }, b: { from: number; to: number }) => a.from - b.from || a.to - b.to;
 
 /** Every marked range, by position. */
 export function markedRanges(state: EditorState): MarkRange[] {

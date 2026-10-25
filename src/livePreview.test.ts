@@ -8,6 +8,7 @@ import { redo, undo, undoDepth } from "@codemirror/commands";
 import { buildDecorations, livePreview, revealedRanges, taskClick, taskHandlers, taskToggle } from "./livePreview";
 import { createEditorState, setEditableEffect } from "./editor";
 import { decode, encode } from "./doc";
+import { dimRanges, toggleDim } from "./dim";
 
 type D = { from: number; to: number; cls?: string; hidden: boolean; widget?: WidgetType; checked?: boolean };
 
@@ -378,6 +379,16 @@ describe("task toggle", () => {
     expect(taskToggle(t.view.state, text.indexOf("[ ] c") + 1)).toBeNull();
     expect(taskToggle(t.view.state, text.indexOf(" c"))).toBeNull();
     expect(taskToggle(t.view.state, text.indexOf("[ ] c"))).not.toBeNull();
+  });
+  test("a dim over the task line keeps its span (normal mapping, same length)", () => {
+    const t = setup();
+    const from = TEXT.indexOf("- [ ] a"), to = from + "- [ ] a".length;
+    t.view.set(t.view.state.update({ selection: { anchor: from, head: to } }).state);
+    expect(toggleDim(t.view as never, () => {})).toBe(true);
+    t.view.set(t.view.state.update({ selection: { anchor: 2 } }).state);
+    t.view.dispatch(taskToggle(t.view.state, marker(TEXT, "a"))!);
+    expect(dimRanges(t.view.state)).toEqual([{ from, to }]);
+    expect(t.text().slice(from, to)).toBe("- [x] a");
   });
   test("frozen editor: no toggle", () => {
     const t = setup();

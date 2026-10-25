@@ -40,8 +40,9 @@ fn valid_hash(h: &str) -> bool {
 pub enum SidecarRead {
     None,
     Loaded { entries: Value },
-    /// Ours (v1), but written for other markdown (edited outside Shrike): entries dropped.
-    Stale,
+    /// Ours (v1), but written for other markdown (edited outside Shrike): its entries, for the
+    /// kinds that can re-anchor by their text (#16 dim); the frontend drops the rest.
+    Stale { entries: Value },
     Unreadable { reason: String },
     Newer { version: u64 },
 }
@@ -104,7 +105,7 @@ fn parse(bytes: &[u8], text_hash: &str) -> SidecarRead {
         return unreadable("it has no valid textHash");
     };
     if hash != text_hash {
-        return SidecarRead::Stale;
+        return SidecarRead::Stale { entries };
     }
     SidecarRead::Loaded { entries }
 }
@@ -116,7 +117,7 @@ fn parse(bytes: &[u8], text_hash: &str) -> SidecarRead {
 /// - A loaded sidecar already holding the same entries for `text` (by id, any order) is not
 ///   rewritten; its mode is only narrowed.
 /// - A read-only one is never replaced (`files::write_at_mode`) or removed (an empty-state save
-///   fails unless it is stale).
+///   fails: its entries would come back on load — a stale one's dims re-anchor, #16).
 pub fn write(path: &Path, entries: &[Value], text: &[u8], mode: u32) -> Result<(), String> {
     write_with(path, entries, text, mode, || {}, |f, p| f.set_permissions(p))
 }
@@ -156,16 +157,16 @@ fn write_with(
         SidecarRead::Unreadable { reason } => {
             return Err(format!("The sidecar {shown} was not replaced: {reason}. Move it aside and save again."));
         }
-        SidecarRead::None | SidecarRead::Loaded { .. } | SidecarRead::Stale => {}
+        SidecarRead::None | SidecarRead::Loaded { .. } | SidecarRead::Stale { .. } => {}
     }
     if entries.is_empty() {
         let read_only = file.as_ref().is_some_and(|f| f.metadata().is_ok_and(|m| m.permissions().readonly()));
         return match existing {
             SidecarRead::None => Ok(()),
             _ if !read_only => std::fs::remove_file(path).map_err(|e| format!("Could not remove the sidecar {shown}: {e}")),
-            // Read-only: never removed. A stale one is ignored on load anyway; a loaded one would
-            // bring the removed entries back for this very text, so the save must not count.
-            SidecarRead::Stale => Ok(()),
+            // Read-only: never removed. Its entries would come back on load — a loaded one's for
+            // this very text, a stale one's dims re-anchored by their text (#16) — so the save
+            // must not count.
             _ => Err(format!("The sidecar {shown} is read-only, so its entries could not be removed.")),
         };
     }
@@ -278,7 +279,7 @@ mod tests {
         let (_d, dir) = dir();
         let p = dir.join(".a.md.shrike.json");
         write(&p, &entries(), b"old", 0o644).unwrap();
-        assert_eq!(read(&p, b"new"), SidecarRead::Stale);
+        assert_eq!(read(&p, b"new"), SidecarRead::Stale { entries: Value::Array(entries()) }, "entries delivered for re-anchoring (#16)");
         write(&p, &[], b"new", 0o644).unwrap();
         assert!(!p.exists(), "a stale sidecar is ours: removed");
         write(&p, &entries(), b"old", 0o644).unwrap();
@@ -404,18 +405,19 @@ mod tests {
         }
     }
 
-    /// Round-1 L3, refined in round 2 (L1): a read-only sidecar is never removed. Stale (entries
-    /// for other markdown, ignored on load): an empty-state save leaves it, no error. Loaded (its
-    /// entries would come back for this very text): the save fails, like replacing it.
+    /// Round-1 L3, refined in round 2 (L1) and by #16 round 1 (R1-01): a read-only sidecar is
+    /// never removed, and an empty-state save over it fails — loaded (its entries would come
+    /// back for this very text) or stale (its dims re-anchor on load).
     #[test]
-    fn read_only_sidecar_is_never_removed_and_a_loaded_one_fails_an_empty_save() {
+    fn read_only_sidecar_is_never_removed_and_an_empty_save_over_it_fails() {
         let (_d, dir) = dir();
         let p = dir.join(".a.md.shrike.json");
         write(&p, &entries(), b"old", 0o644).unwrap();
         let before = fs::read_to_string(&p).unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o444)).unwrap();
-        write(&p, &[], b"edited elsewhere", 0o644).unwrap();
-        assert_eq!(fs::read_to_string(&p).unwrap(), before, "stale: left, no error");
+        let err = write(&p, &[], b"edited elsewhere", 0o644).unwrap_err();
+        assert!(err.contains("read-only") && err.contains("could not be removed"), "{err}");
+        assert_eq!(fs::read_to_string(&p).unwrap(), before, "stale: left, and the save reports it");
         let err = write(&p, &[], b"old", 0o644).unwrap_err();
         assert!(err.contains("read-only") && err.contains("could not be removed"), "{err}");
         assert_eq!(fs::read_to_string(&p).unwrap(), before, "loaded: left, and the save reports it");
@@ -594,5 +596,21 @@ mod tests {
         // A real change in a nested number is still a change.
         let changed = vec![json!({ "id": "e", "kind": "test", "v": 1, "from": 0, "to": 1, "data": { "score": 1, "nested": [3] } })];
         assert!(write(&p, &changed, b"a", 0o644).unwrap_err().contains("read-only"));
+    }
+
+    // --- #16 round 1. ---
+
+    /// R1-01: undimming the last (re-anchored) dim and saving over a read-only stale sidecar must
+    /// not report success — the dim would come back on reopen.
+    #[test]
+    fn stale_read_only_dim_removal_is_not_reported_as_saved() {
+        let (_d, dir) = dir();
+        let p = dir.join(".a.md.shrike.json");
+        let dims = vec![json!({ "id": "d", "kind": "dim", "v": 1, "from": 4, "to": 7, "data": { "text": "two" } })];
+        write(&p, &dims, b"one two", 0o644).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o444)).unwrap();
+        assert_eq!(read(&p, b"prefix one two"), SidecarRead::Stale { entries: Value::Array(dims.clone()) });
+        assert!(write(&p, &[], b"prefix one two", 0o644).unwrap_err().contains("read-only"));
+        assert_eq!(read(&p, b"prefix one two"), SidecarRead::Stale { entries: Value::Array(dims) }, "left as it was");
     }
 }

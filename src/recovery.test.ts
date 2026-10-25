@@ -7,6 +7,8 @@ import { DocumentController, type ExternalChoice, type Host, type SaveChoice, ty
 import { EditorView, type ViewUpdate } from "@codemirror/view";
 import { persistedChange } from "./editor";
 import { addEntry, getEntries, removeEntry, updateEntry, type Entries, type SidecarRead } from "./sidecar";
+import { DIM_KIND, dimRanges, droppedNotice, toggleDim } from "./dim";
+import { EditorSelection } from "@codemirror/state";
 
 // End to end over the controller, the scheduler and a model of recovery.rs's store. "Forced
 // termination" = a run abandoned without the clean-exit path; "relaunch" = a new run (new store
@@ -85,6 +87,8 @@ type Opts = {
   writeFails?: boolean;
   /** The text is written, the sidecar write fails (sidecar.rs reports `sidecarError`). */
   sidecarFails?: boolean;
+  /** Existing sidecars are read-only (sidecar.rs: never replaced or removed; the save reports it). */
+  sidecarReadOnly?: boolean;
   /** Runs inside readFile before it completes. */
   duringRead?: () => void;
   /** Runs inside writeFile before it completes (awaited). */
@@ -105,7 +109,7 @@ function launch(disk: Disk, opts: Opts = {}) {
         : sc === "unreadable" ? { status: "unreadable", reason: "it is not a JSON object" }
         : sc === "newer" ? { status: "newer", version: 2 }
         : sc.text === disk.files[p] ? { status: "loaded", entries: structuredClone(sc.entries) }
-        : { status: "stale" };
+        : { status: "stale", entries: structuredClone(sc.entries) };
       return { text: disk.files[p], baseline: disk.stamp(p), sidecar };
     }),
     writeFile: vi.fn(async (p: string, c: string, baseline: string | null, entries: Entries) => {
@@ -121,6 +125,7 @@ function launch(disk: Disk, opts: Opts = {}) {
       // Then the sidecar, as sidecar::write does.
       const sc = disk.sidecars[p];
       const ours = sc === undefined || typeof sc === "object";
+      if (opts.sidecarReadOnly && sc !== undefined) return { ...saved, sidecarError: `The sidecar of ${p} is read-only, so its entries could not be removed.` };
       if (entries.length === 0) {
         if (ours) delete disk.sidecars[p];
         return saved;
@@ -135,6 +140,7 @@ function launch(disk: Disk, opts: Opts = {}) {
     askSaveChanges: vi.fn(async () => opts.choice ?? "cancel"),
     askExternalChange: vi.fn(async () => opts.external ?? "cancel"),
     showError: vi.fn(async () => {}),
+    showNotice: vi.fn(async () => {}),
     setTitle: () => {},
     takeRecovery: vi.fn(async () => (opts.recover === false ? null : store.newest())),
   };
@@ -1324,5 +1330,292 @@ describe("sidecar (#13)", () => {
     await run.c.openPath("/b.md");
     expect(run.host.askSaveChanges).toHaveBeenCalledTimes(1);
     expect(run.text()).toBe("Bye");
+  });
+});
+
+describe("dim (#16)", () => {
+  type Run = ReturnType<typeof launch>;
+  /** Select the first occurrence of `s` and toggle Dim. */
+  const toggle = (run: Run, s: string) => {
+    const from = run.text().indexOf(s);
+    run.dispatch({ selection: EditorSelection.single(from, from + s.length) });
+    return toggleDim(run.view, () => {});
+  };
+  const dimmed = (run: Run) => dimRanges(run.getState()).map((r) => run.getState().sliceDoc(r.from, r.to));
+  const onDiskDims = (disk: Disk, p: string) => {
+    const sc = disk.sidecars[p];
+    return typeof sc === "object" ? sc.entries.filter((e) => e.kind === DIM_KIND).map((e) => [e.from, e.to, e.data]) : sc;
+  };
+  /** /a.md saved with "one two three" and "two", "three" dimmed; then a fresh run. */
+  async function savedWithDims(opts: Opts = {}) {
+    const disk = new Disk();
+    disk.files["/a.md"] = "one two three";
+    const run = launch(disk);
+    await run.c.openPath("/a.md");
+    toggle(run, "two");
+    toggle(run, "three");
+    expect(await run.c.save()).toBe(true);
+    return { disk, next: launch(disk, opts) };
+  }
+
+  test("a dim-only change is dirty; undo back is clean; saved, it persists across reopen (clean)", async () => {
+    const disk = new Disk();
+    disk.files["/a.md"] = "one two";
+    const run = launch(disk);
+    await run.c.openPath("/a.md");
+    toggle(run, "two");
+    expect(run.c.isDirty()).toBe(true);
+    run.undoOnce();
+    expect(run.c.isDirty()).toBe(false);
+    run.redoOnce();
+    expect(run.c.isDirty()).toBe(true);
+    expect(await run.c.save()).toBe(true);
+    expect(run.c.isDirty()).toBe(false);
+    const next = launch(disk);
+    await next.c.openPath("/a.md");
+    expect(dimmed(next)).toEqual(["two"]);
+    expect(next.c.isDirty()).toBe(false);
+    expect(next.host.showNotice).not.toHaveBeenCalled();
+  });
+
+  test("the sidecar stores each dim's offsets and its covered text as it is when saved", async () => {
+    const disk = new Disk();
+    disk.files["/a.md"] = "one two";
+    const run = launch(disk);
+    await run.c.openPath("/a.md");
+    toggle(run, "two");
+    run.dispatch({ changes: { from: 5, insert: "-" } }); // inside
+    expect(await run.c.save()).toBe(true);
+    expect(onDiskDims(disk, "/a.md")).toEqual([[4, 8, { text: "t-wo" }]]);
+    expect(run.c.isDirty()).toBe(false);
+  });
+
+  test("reopen after an external edit drops only dims whose text is gone, with one notice; opens clean", async () => {
+    const { disk, next } = await savedWithDims();
+    disk.external("/a.md", "three, and one more");
+    await next.c.openPath("/a.md");
+    expect(dimmed(next)).toEqual(["three"]);
+    expect(next.host.showNotice).toHaveBeenCalledExactlyOnceWith("Dim", droppedNotice(1));
+    // Round 3 (L1): a restore is not an edit — clean; the next save writes the restored dims.
+    expect(next.c.isDirty()).toBe(false);
+    expect(await next.c.save()).toBe(true);
+    expect(onDiskDims(disk, "/a.md")).toEqual([[0, 5, { text: "three" }]]);
+    // Reopened after that save (a new session): the same dims, clean, no notice.
+    const again = launch(disk);
+    await again.c.openPath("/a.md");
+    expect(dimmed(again)).toEqual(["three"]);
+    expect(again.c.isDirty()).toBe(false);
+    expect(again.host.showNotice).not.toHaveBeenCalled();
+  });
+
+  test("round 3 (L1): the removal notice shows once per session per path and sidecar content; changed content shows it again", async () => {
+    const { disk, next: run } = await savedWithDims();
+    disk.files["/b.md"] = "other";
+    disk.external("/a.md", "three, and one more");
+    await run.c.openPath("/a.md");
+    await run.c.openPath("/b.md");
+    await run.c.openPath("/a.md");
+    expect(run.host.showNotice).toHaveBeenCalledTimes(1);
+    // The sidecar on disk changes (another dim, whose text is also gone): new content, new notice.
+    const sc = disk.sidecars["/a.md"] as { entries: Entries; text: string };
+    sc.entries = [...sc.entries, { id: "x", kind: DIM_KIND, v: 1, from: 0, to: 4, data: { text: "zzzz" } }];
+    await run.c.openPath("/b.md");
+    await run.c.openPath("/a.md");
+    expect(run.host.showNotice).toHaveBeenCalledTimes(2);
+    expect(run.host.showNotice).toHaveBeenLastCalledWith("Dim", droppedNotice(2));
+    // Another session: shown again (in-memory only).
+    const other = launch(disk);
+    await other.c.openPath("/a.md");
+    expect(other.host.showNotice).toHaveBeenCalledTimes(1);
+  });
+
+  test("round 3 (L1): an untouched CRLF / mixed-EOL file whose dims moved is not prompted for or rewritten on quit", async () => {
+    const { disk } = await savedWithDims();
+    const raw = "Preface.\r\none two\nthree\r\n";
+    disk.external("/a.md", raw);
+    const run = launch(disk, { choice: "save" });
+    await run.c.openPath("/a.md");
+    expect(dimmed(run)).toEqual(["two", "three"]);
+    expect(run.c.isDirty()).toBe(false);
+    expect(await run.quit()).toBe(true);
+    expect(run.host.askSaveChanges).not.toHaveBeenCalled();
+    expect(run.host.writeFile).not.toHaveBeenCalled();
+    expect(disk.files["/a.md"]).toBe(raw);
+  });
+
+  test("round 3 (L1): an agent's open of a file whose dims moved leaves it clean: its next open_file is opened", async () => {
+    const { disk } = await savedWithDims();
+    disk.external("/a.md", "An agent's line.\none two three");
+    disk.files["/b.md"] = "other";
+    const run = launch(disk);
+    const read = async (p: string) => run.host.readFile(p);
+    const a = await read("/a.md");
+    expect(run.c.openForAgent("/a.md", a.text, a.baseline, Infinity, Date.now, a.sidecar)).toBe("opened");
+    expect(dimmed(run)).toEqual(["two", "three"]);
+    expect(run.c.isDirty()).toBe(false);
+    const b = await read("/b.md");
+    expect(run.c.openForAgent("/b.md", b.text, b.baseline, Infinity, Date.now, b.sidecar)).toBe("opened");
+  });
+
+  test("R3-01: a loaded (hash-matching) sidecar re-anchored by text loads clean; the next save persists the repair", async () => {
+    const disk = new Disk();
+    disk.files["/a.md"] = "abcde";
+    disk.sidecars["/a.md"] = { entries: [{ id: "d", kind: DIM_KIND, v: 1, from: 0, to: 3, data: { text: "cde" } }], text: "abcde" };
+    const run = launch(disk);
+    await run.c.openPath("/a.md");
+    expect(getEntries(run.getState())).toMatchObject([{ from: 2, to: 5 }]);
+    expect(run.c.isDirty()).toBe(false);
+    expect(await run.c.save()).toBe(true);
+    expect(onDiskDims(disk, "/a.md")).toEqual([[2, 5, { text: "cde" }]]);
+  });
+
+  test("round 3 (L2): a dim whose words were deleted (only whitespace left) is not kept, written or reported", async () => {
+    const disk = new Disk();
+    disk.files["/a.md"] = "x foo bar y";
+    const run = launch(disk);
+    await run.c.openPath("/a.md");
+    toggle(run, "foo bar");
+    run.dispatch({ changes: { from: 2, to: 5 } }); // "foo"
+    expect(dimmed(run)).toEqual([" bar"]);
+    run.dispatch({ changes: { from: 3, to: 6 } }); // "bar": only " " left
+    expect(getEntries(run.getState())).toEqual([]);
+    run.undoOnce();
+    expect(dimmed(run)).toEqual([" bar"]); // undo brings it back with the text
+    run.redoOnce();
+    expect(getEntries(run.getState())).toEqual([]);
+    expect(await run.c.save()).toBe(true);
+    expect(disk.sidecars["/a.md"]).toBeUndefined();
+    const next = launch(disk);
+    await next.c.openPath("/a.md");
+    expect(next.host.showNotice).not.toHaveBeenCalled();
+    expect(next.c.isDirty()).toBe(false);
+  });
+
+  test("every dim gone: the notice counts them all", async () => {
+    const { disk, next } = await savedWithDims();
+    disk.external("/a.md", "nothing left");
+    await next.c.openPath("/a.md");
+    expect(dimmed(next)).toEqual([]);
+    expect(next.host.showNotice).toHaveBeenCalledExactlyOnceWith("Dim", droppedNotice(2));
+  });
+
+  test("a prefix inserted elsewhere keeps later dims (re-anchored), no notice", async () => {
+    const { disk, next } = await savedWithDims();
+    disk.external("/a.md", "Preface. one two three");
+    await next.c.openPath("/a.md");
+    expect(dimRanges(next.getState())).toEqual([{ from: 13, to: 16 }, { from: 17, to: 22 }]);
+    expect(dimmed(next)).toEqual(["two", "three"]);
+    expect(next.host.showNotice).not.toHaveBeenCalled();
+  });
+
+  test("Reload after an external edit re-anchors too", async () => {
+    const { disk, next } = await savedWithDims({ external: "reload" });
+    await next.c.openPath("/a.md");
+    toggle(next, "one"); // unsaved, dropped by the Reload
+    disk.external("/a.md", "three two one");
+    expect(await next.c.save()).toBe(false); // changed on disk → Reload
+    expect(next.text()).toBe("three two one");
+    expect(dimmed(next)).toEqual(["three", "two"]); // both re-anchored
+    expect(getEntries(next.getState())).toHaveLength(2);
+    expect(next.c.isDirty()).toBe(false); // a restore is not an edit (round 3, L1)
+  });
+
+  test("a stale sidecar: dims re-anchor, other kinds are dropped as before (#13)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const disk = new Disk();
+    disk.files["/a.md"] = "Hey one two";
+    disk.sidecars["/a.md"] = {
+      entries: [
+        { id: "d", kind: DIM_KIND, v: 1, from: 4, to: 7, data: { text: "two" } },
+        { id: "alt", kind: "alt", v: 1, from: 0, to: 3, data: { original: "x" } },
+      ],
+      text: "one two",
+    };
+    const run = launch(disk);
+    await run.c.openPath("/a.md");
+    expect(getEntries(run.getState())).toEqual([{ id: "d", kind: DIM_KIND, v: 1, from: 8, to: 11, data: { text: "two" } }]);
+    warn.mockRestore();
+  });
+
+  test("recovery carries the dims (with their covered text)", async () => {
+    const disk = new Disk();
+    disk.files["/a.md"] = "one two";
+    const run = launch(disk);
+    await run.c.openPath("/a.md");
+    toggle(run, "two");
+    run.dispatch({ changes: { from: 7, insert: "!" } }); // at the end: outside
+    await run.tick();
+    const snap = disk.snapshots.get(getIdentity(run.getState()).id)!;
+    expect((snap.extra as { sidecar: Entries }).sidecar.map((e) => [e.kind, e.from, e.to, e.data])).toEqual([[DIM_KIND, 4, 7, { text: "two" }]]);
+    const next = launch(disk);
+    expect(await next.c.recover()).toBe(true);
+    expect(next.text()).toBe("one two!");
+    expect(dimmed(next)).toEqual(["two"]);
+    expect(next.c.isDirty()).toBe(true);
+  });
+
+  test("R1-03: the snapshot stores the covered text after an edit inside the dim", async () => {
+    const disk = new Disk();
+    disk.files["/a.md"] = "one two";
+    const run = launch(disk);
+    await run.c.openPath("/a.md");
+    toggle(run, "two");
+    run.dispatch({ changes: { from: 5, insert: "-" } }); // inside
+    expect(getEntries(run.getState())[0].data).toEqual({ text: "two" }); // held: as made
+    await run.tick();
+    const snap = disk.snapshots.get(getIdentity(run.getState()).id)!;
+    expect((snap.extra as { sidecar: Entries }).sidecar.map((e) => [e.from, e.to, e.data])).toEqual([[4, 8, { text: "t-wo" }]]);
+  });
+
+  test("R1-01: undimming a re-anchored dim over a read-only stale sidecar is not a save; it stays dirty", async () => {
+    const { disk } = await savedWithDims();
+    disk.external("/a.md", "prefix one two three");
+    const run = launch(disk, { sidecarReadOnly: true });
+    await run.c.openPath("/a.md");
+    expect(dimmed(run)).toEqual(["two", "three"]);
+    toggle(run, "two");
+    toggle(run, "three");
+    expect(getEntries(run.getState())).toEqual([]);
+    expect(await run.c.save()).toBe(false);
+    expect(run.host.showError).toHaveBeenCalledWith("Sidecar not saved", expect.stringContaining("read-only"));
+    expect(run.c.isDirty()).toBe(true);
+    // The sidecar on disk is untouched: reopening brings the dims back, which is why it can't count as saved.
+    const next = launch(disk);
+    await next.c.openPath("/a.md");
+    expect(dimmed(next)).toEqual(["two", "three"]);
+  });
+
+  test("round 4 (R4-02): a second drop from the same (unchanged) stale sidecar gets its own notice", async () => {
+    const { disk, next: run } = await savedWithDims();
+    disk.files["/b.md"] = "other";
+    disk.external("/a.md", "one three");
+    await run.c.openPath("/a.md");
+    expect(run.host.showNotice).toHaveBeenCalledExactlyOnceWith("Dim", droppedNotice(1));
+    disk.external("/a.md", "one"); // the sidecar on disk is still the same
+    await run.c.openPath("/b.md");
+    await run.c.openPath("/a.md");
+    expect(dimmed(run)).toEqual([]);
+    expect(run.host.showNotice).toHaveBeenCalledTimes(2);
+    expect(run.host.showNotice).toHaveBeenLastCalledWith("Dim", droppedNotice(2));
+    // Reopening with the same drops: no repeat.
+    await run.c.openPath("/b.md");
+    await run.c.openPath("/a.md");
+    expect(run.host.showNotice).toHaveBeenCalledTimes(2);
+  });
+
+  test("round 4 (Codex R4-02): identical sidecars on different paths each get their own notice", async () => {
+    const disk = new Disk();
+    const gone = [{ id: "d", kind: DIM_KIND, v: 1, from: 0, to: 4, data: { text: "gone" } }];
+    for (const p of ["/a.md", "/b.md"]) {
+      disk.files[p] = "present";
+      disk.sidecars[p] = { entries: structuredClone(gone), text: "the old text" };
+    }
+    const run = launch(disk);
+    await run.c.openPath("/a.md");
+    await run.c.openPath("/b.md");
+    expect(run.host.showNotice).toHaveBeenCalledTimes(2);
+    await run.c.openPath("/a.md");
+    await run.c.openPath("/b.md");
+    expect(run.host.showNotice).toHaveBeenCalledTimes(2);
   });
 });

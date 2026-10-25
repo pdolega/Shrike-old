@@ -13,14 +13,17 @@ export function normalizeEol(s: string): string {
   return s.replace(EOL, "\n");
 }
 
-/** Occurrences of `needle` in `doc`, overlapping ones counted (as if the search restarted at
- *  match + 1), stopping at `limit`; `first` = the first match or -1. Linear time in
- *  `doc.length + needle.length` (Knuth–Morris–Pratt over UTF-16 units): `indexOf` is
- *  O(doc × needle) in the worst case — a near-miss needle on repetitive text runs for minutes on
- *  the webview thread. */
-export function countOccurrences(doc: string, needle: string, limit: number): { count: number; first: number } {
+/** Every start of `needle` in `doc`, in order, overlapping ones included (as if the search
+ *  restarted at match + 1); an empty needle occurs at every offset 0..doc.length. Linear time in
+ *  `doc.length + needle.length` (Knuth–Morris–Pratt over UTF-16 units), however far it is run:
+ *  `indexOf` is O(doc × needle) in the worst case — a near-miss or overlapping needle on
+ *  repetitive text runs for minutes on the webview thread. Shared by #9 edits and #16 dim. */
+export function* occurrences(doc: string, needle: string): Generator<number, void, undefined> {
   const m = needle.length;
-  if (m === 0) return { count: Math.min(limit, doc.length + 1), first: limit > 0 ? 0 : -1 };
+  if (m === 0) {
+    for (let i = 0; i <= doc.length; i++) yield i;
+    return;
+  }
   // fail[j]: length of the longest proper border of needle[0..j].
   const fail = new Int32Array(m);
   for (let j = 1, k = 0; j < m; j++) {
@@ -28,16 +31,24 @@ export function countOccurrences(doc: string, needle: string, limit: number): { 
     if (needle.charCodeAt(j) === needle.charCodeAt(k)) k++;
     fail[j] = k;
   }
-  let count = 0;
-  let first = -1;
-  for (let i = 0, k = 0; i < doc.length && count < limit; i++) {
+  for (let i = 0, k = 0; i < doc.length; i++) {
     while (k > 0 && doc.charCodeAt(i) !== needle.charCodeAt(k)) k = fail[k - 1];
     if (doc.charCodeAt(i) === needle.charCodeAt(k)) k++;
     if (k === m) {
-      if (count === 0) first = i - m + 1;
-      count++;
+      yield i - m + 1;
       k = fail[k - 1]; // keep overlapping matches
     }
+  }
+}
+
+/** [`occurrences`] counted, stopping at `limit`; `first` = the first match or -1. */
+export function countOccurrences(doc: string, needle: string, limit: number): { count: number; first: number } {
+  let count = 0;
+  let first = -1;
+  if (limit <= 0) return { count, first };
+  for (const at of occurrences(doc, needle)) {
+    if (count === 0) first = at;
+    if (++count >= limit) break;
   }
   return { count, first };
 }

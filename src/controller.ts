@@ -4,6 +4,7 @@ import { getPersisted, metadataChanged, type Persisted } from "./bridge";
 import { clearAgentMarks, hasAgentMarks, liveMarkIds, marksOfIds, retireAgentMarks } from "./agentMarks";
 import { DEFAULT_FORMAT, decode, encode, type FileFormat } from "./doc";
 import { entriesEqual, entriesFromDisk, getEntries, parseEntries, type Entries, type SidecarRead } from "./sidecar";
+import { DIM_KIND, dimRestorer, droppedKey, droppedNotice, entriesForDisk } from "./dim";
 import { setDocumentPath } from "./images";
 
 export type SaveChoice = "save" | "discard" | "cancel";
@@ -60,6 +61,8 @@ export interface Host {
   /** The file changed or vanished since we read or saved it. Cancel must be the default. */
   askExternalChange(name: string, change: ExternalChange): Promise<ExternalChoice>;
   showError(title: string, message: string): Promise<void>;
+  /** Information, not a failure (#16: dims dropped on load). */
+  showNotice?(title: string, message: string): Promise<void>;
   setTitle(title: string): void;
   /** Launch: if a run didn't exit cleanly, offer its snapshot; resolves to it if the user chose
    *  Recover, else null. */
@@ -96,6 +99,9 @@ export class DocumentController {
   /** What the file at `path` was when we last read or wrote it; null for a new document. */
   private baseline: string | null = null;
   private lastTitle = "";
+  /** #16: dim-removal notices already shown this session, by (canonical path, the dropped dims'
+   *  ids and stored text): reopening doesn't repeat a notice, but every further drop gets one. */
+  private noticesShown = new Set<string>();
   private queue: Promise<unknown> = Promise.resolve();
   private closing = false;
   private pending = 0;
@@ -257,7 +263,7 @@ export class DocumentController {
   snapshot(): Snapshot {
     const state = this.editor.getState();
     const { path, format, baseline } = this;
-    const sidecar = getEntries(state);
+    const sidecar = entriesForDisk(state);
     return { ...getPersisted(state), text: state.doc.toString(), format, path, baseline, extra: sidecar.length ? { sidecar } : null };
   }
 
@@ -292,10 +298,20 @@ export class DocumentController {
     this.refreshTitle();
   }
 
-  /** Open, Reload and an agent's open: the file as read (decoded) with its sidecar's entries. */
+  /** Open, Reload and an agent's open: the file as read (decoded) with its sidecar's entries,
+   *  dims (#16) restored by their text, clean: a restore that moved or dropped dims is not an
+   *  edit; the next save writes the restored dims. One notice if any were dropped, at most once
+   *  per session for this path and these dropped dims. */
   private loadFromDisk(path: string, loaded: Loaded, identity?: Persisted): void {
     const { text, format } = decode(loaded.text);
-    this.load(text, format, path, loaded.baseline, { identity, sidecar: entriesFromDisk(loaded.sidecar, text.length) });
+    const { entries, dropped } = entriesFromDisk(loaded.sidecar, text, [dimRestorer]);
+    this.load(text, format, path, loaded.baseline, { identity, sidecar: entries });
+    const gone = dropped[DIM_KIND] ?? [];
+    if (!gone.length) return;
+    const key = `${path}\0${droppedKey(gone)}`;
+    if (this.noticesShown.has(key)) return;
+    this.noticesShown.add(key);
+    this.host.showNotice?.("Dim", droppedNotice(gone.length)).catch((e) => console.error("Shrike: notice failed", e));
   }
 
   private async doConfirmDiscard(): Promise<boolean> {
@@ -344,12 +360,13 @@ export class DocumentController {
   private async writeTo(path: string): Promise<boolean> {
     const state = this.editor.getState(); // snapshot: edits typed during the write stay dirty
     const contents = encode(state.doc.toString(), this.format);
-    const sidecar = getEntries(state);
+    const sidecar = getEntries(state); // as held (dirty compares these); written with dims' text now
+    const onDisk = entriesForDisk(state);
     let expected = path === this.path ? this.baseline : null;
     for (;;) {
       let written: Written;
       try {
-        written = await this.host.writeFile(path, contents, expected, sidecar);
+        written = await this.host.writeFile(path, contents, expected, onDisk);
       } catch (e) {
         await this.host.showError("Could not save file", String(e));
         return false;
