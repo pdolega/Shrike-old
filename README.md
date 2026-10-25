@@ -16,7 +16,7 @@ AI-oriented markdown editor for Mac. POC stage.
 
 ## Shortcuts
 
-⌘N new · ⌘O open · ⌘S save · ⇧⌘S save as · ⌘/ toggle rendered/source · ⌘W close · ⌘Q quit · ⌥⌘] / ⌥⌘[ next / previous agent change · ⌥⌘A alternatives for the selection (Tab / ⇧Tab cycle, Enter keep, Esc cancel)
+⌘N new · ⌘O open · ⌘S save · ⇧⌘S save as · ⌘/ toggle rendered/source · ⌘W close · ⌘Q quit · ⌥⌘] / ⌥⌘[ next / previous agent change · ⌥⌘A alternatives for the selection (Tab / ⇧Tab cycle, Enter keep, Esc cancel) · ⌘K inline assist on the selection (rewrite, shorten, tone, continue or your own instruction; Enter keep, Esc discard)
 
 ## MCP (agents)
 
@@ -75,6 +75,7 @@ Manual client checks (Claude Code, Cursor, Claude Desktop): [docs/mcp-manual-mat
 
 ## Notes
 
+- Inline assist (⌘K) sends the selected text and your instruction to Anthropic with your key; it stores nothing beside the file.
 - Alternatives (⌥⌘A) sends the selected text to Anthropic with your key. Keeping an alternative stores the text it replaced and the two options you didn't keep in a hidden `.<name>.shrike.json` beside the file (with other editor state); it travels with the folder (git, sync, zip). Deleting that file while the document is closed drops it (and any other editor state kept there).
 
 - Files with mixed line endings are normalized to their dominant ending on save.

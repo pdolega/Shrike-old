@@ -8,6 +8,12 @@
   --agent-edit: rgba(214, 160, 30, 0.22);
   --agent-del: #b5761a;
   --alt-preview: rgba(59, 110, 168, 0.12);
+  --ia-del: #b3412f;
+  --ia-del-bg: rgba(179, 65, 47, 0.1);
+  --ia-ins: #2f7a3b;
+  --ia-ins-bg: rgba(47, 122, 59, 0.12);
+  --ia-target: rgba(59, 110, 168, 0.18);
+  --ia-panel: #ffffff;
   color-scheme: light dark;
 }
 @media (prefers-color-scheme: dark) {
@@ -20,6 +26,12 @@
     --agent-edit: rgba(240, 190, 70, 0.2);
     --agent-del: #e0a94c;
     --alt-preview: rgba(141, 180, 226, 0.16);
+    --ia-del: #ef8a78;
+    --ia-del-bg: rgba(239, 138, 120, 0.12);
+    --ia-ins: #8fd19a;
+    --ia-ins-bg: rgba(143, 209, 154, 0.14);
+    --ia-target: rgba(141, 180, 226, 0.22);
+    --ia-panel: #1d2338;
   }
 }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
@@ -66,6 +78,20 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 .cm-alt-preview { white-space: pre-wrap; background: var(--alt-preview); border-radius: 2px; }
 .cm-alt-original { outline: 1px dashed var(--muted); border-radius: 2px; }
 .cm-alt-count { color: var(--muted); font-size: 0.7em; margin-left: 4px; vertical-align: super; user-select: none; }
+
+/* Inline assist (#15): the marked selection, its ⌘K prompt, the diff preview and its bar. */
+.cm-ia-target { background: var(--ia-target); border-radius: 2px; }
+.cm-ia-del { color: var(--ia-del); background: var(--ia-del-bg); text-decoration: line-through; }
+.cm-ia-ins { white-space: pre-wrap; color: var(--ia-ins); background: var(--ia-ins-bg); border-radius: 2px; }
+/* CodeMirror adds .cm-tooltip to the element `create` returns, i.e. the .cm-ia-* root itself; the
+   repeated class outranks the base theme's `.ͼ… .cm-tooltip` light background (round 2, R2-01). */
+.cm-tooltip.cm-tooltip.cm-ia-prompt, .cm-tooltip.cm-tooltip.cm-ia-bar { background: var(--ia-panel); color: var(--fg); border: 1px solid var(--code-bg); border-radius: 6px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18); }
+.cm-ia-prompt { display: flex; flex-direction: column; gap: 6px; padding: 8px; width: min(420px, 80vw); font: 13px -apple-system, system-ui, sans-serif; }
+.cm-ia-input { font: inherit; padding: 5px 8px; border: 1px solid var(--muted); border-radius: 4px; background: var(--bg); color: var(--fg); }
+.cm-ia-presets { display: flex; flex-wrap: wrap; gap: 4px; }
+.cm-ia-preset, .cm-ia-accept, .cm-ia-discard { font: inherit; padding: 2px 8px; border: 1px solid var(--code-bg); border-radius: 4px; background: var(--code-bg); color: var(--fg); cursor: pointer; }
+.cm-ia-preset.cm-ia-active { border-color: var(--accent); color: var(--accent); }
+.cm-ia-bar { display: flex; gap: 6px; align-items: center; padding: 4px 6px; font: 12px -apple-system, system-ui, sans-serif; color: var(--muted); }
 
 /* AI API key sheet (#12) */
 dialog.ai-key { border: 1px solid var(--muted); border-radius: 10px; background: var(--bg); color: var(--fg); width: 26rem; max-width: calc(100vw - 32px); padding: 18px 20px; font: 13px -apple-system, system-ui, sans-serif; }

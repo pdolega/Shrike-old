@@ -21,6 +21,11 @@ const probe = vi.hoisted(() => ({
   altDeps: undefined as unknown,
   altStart: vi.fn(async () => {}),
   altReplaced: vi.fn(() => void probe.log.push("documentReplaced")),
+  /** What main.ts passed to `new InlineAssist`. */
+  iaDeps: undefined as unknown,
+  iaStart: vi.fn(() => {}),
+  iaReplaced: vi.fn(() => void probe.log.push("inline documentReplaced")),
+  focus: vi.fn(),
   viewSetState: vi.fn(() => void probe.log.push("setState")),
   /** #18: the image cache's documentReplaced, and the host main.ts installed. */
   imagesReplaced: vi.fn(() => void probe.log.push("images documentReplaced")),
@@ -45,7 +50,7 @@ vi.mock("@tauri-apps/api/window", () => ({
   }),
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ message: probe.message }));
-vi.mock("@codemirror/view", () => ({ EditorView: class { focus() {} dispatch = probe.editorDispatch; setState = probe.viewSetState; } }));
+vi.mock("@codemirror/view", () => ({ EditorView: class { focus = probe.focus; dispatch = probe.editorDispatch; setState = probe.viewSetState; } }));
 vi.mock("./editor", () => ({ setEditableEffect: { of: vi.fn() }, toggleModeEffect: vi.fn() }));
 vi.mock("./agentMarks", () => ({
   nextAgentChange: vi.fn(() => (probe.log.push("next agent change"), true)),
@@ -61,6 +66,13 @@ vi.mock("./alternatives", () => ({
     start = probe.altStart;
     documentReplaced = probe.altReplaced;
     constructor(deps: unknown) { probe.altDeps = deps; }
+  },
+}));
+vi.mock("./inlineAssist", () => ({
+  InlineAssist: class {
+    start = probe.iaStart;
+    documentReplaced = probe.iaReplaced;
+    constructor(deps: unknown) { probe.iaDeps = deps; }
   },
 }));
 vi.mock("./mcp", () => ({
@@ -237,12 +249,27 @@ test("menu: Alternatives… starts a session; its deps check the key through Rus
   expect(probe.message).toHaveBeenLastCalledWith("Select the text to rewrite first.", { title: "Alternatives", kind: "info" });
 });
 
-test("the editor adapter's setState cancels a pending alternatives request first, then installs the state", () => {
+test("menu: Inline Assist… opens the prompt; its deps share the target and client, show an info sheet, focus the editor", () => {
+  probe.listeners.menu({ payload: "inline_assist" });
+  expect(probe.iaStart).toHaveBeenCalledOnce();
+  const alt = probe.altDeps as { target: unknown; client: unknown; hasKey: unknown };
+  const deps = probe.iaDeps as { target: unknown; client: unknown; hasKey: unknown; notify(m: string): void; focus(): void };
+  expect(deps.target).toBe(alt.target);
+  expect(deps.client).toBe(alt.client);
+  expect(deps.hasKey).toBe(alt.hasKey);
+  deps.notify("Select the text to work on first.");
+  expect(probe.message).toHaveBeenLastCalledWith("Select the text to work on first.", { title: "Inline Assist", kind: "info" });
+  probe.focus.mockClear();
+  deps.focus();
+  expect(probe.focus).toHaveBeenCalledOnce();
+});
+
+test("the editor adapter's setState cancels pending AI session requests first, then installs the state", () => {
   const editor = probe.args[0] as { setState(s: unknown): void };
   probe.log.length = 0;
   const s = {};
   editor.setState(s);
-  expect(probe.log).toEqual(["documentReplaced", "images documentReplaced", "setState"]);
+  expect(probe.log).toEqual(["documentReplaced", "inline documentReplaced", "images documentReplaced", "setState"]);
   expect(probe.viewSetState).toHaveBeenLastCalledWith(s);
 });
 

@@ -40,6 +40,7 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .item(&item(app, "prev_agent_change", "Previous Agent Change", "CmdOrCtrl+Alt+[")?)
         .separator()
         .item(&item(app, "alternatives", "Alternatives…", "CmdOrCtrl+Alt+A")?)
+        .item(&item(app, "inline_assist", "Inline Assist…", "CmdOrCtrl+K")?)
         .build()?;
     let view = SubmenuBuilder::new(app, "View")
         .item(&item(app, "toggle_view", "Toggle Source View", "CmdOrCtrl+/")?)
@@ -83,13 +84,19 @@ mod tests {
         keys
     }
 
-    /// Round 4 (R4-06): the documented shortcuts keep their accelerators (README, alternatives spec).
+    /// Round 4 (R4-06): the documented shortcuts keep their accelerators (README, alternatives and
+    /// inline-assist specs).
     #[test]
     fn documented_accelerators() {
         let src = include_str!("menu.rs");
         let src = &src[src.find("pub fn build").unwrap()..src.find("#[cfg(test)]").unwrap()];
-        let call = r#"item(app, "alternatives", "Alternatives…", "CmdOrCtrl+Alt+A")"#;
-        assert!(src.contains(call), "{call} not in menu::build");
+        for call in [
+            r#"item(app, "alternatives", "Alternatives…", "CmdOrCtrl+Alt+A")"#,
+            r#"item(app, "inline_assist", "Inline Assist…", "CmdOrCtrl+K")"#,
+        ] {
+            assert!(src.contains(call), "{call} not in menu::build");
+        }
+        assert_eq!(src.matches(r#""CmdOrCtrl+K""#).count(), 1, "⌘K bound once");
     }
 
     /// Codex R4-06: every menu item's id has a frontend action and every action a menu item, so a
