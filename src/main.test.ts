@@ -1,4 +1,4 @@
-import { beforeAll, expect, test, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 import type { Host } from "./controller";
 
 // Boot main.ts with Tauri, CodeMirror and the controller faked, and capture the Host it builds:
@@ -19,6 +19,9 @@ const probe = vi.hoisted(() => ({
   /** #18: the image cache's documentReplaced, and the host main.ts installed. */
   imagesReplaced: vi.fn(() => void probe.log.push("images documentReplaced")),
   imageHost: undefined as unknown,
+  message: vi.fn(async () => {}),
+  /** Paths whose (fake) open fails after its delay, as an unreadable file does (#20). */
+  openFails: new Set<string>(),
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: probe.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({
@@ -35,7 +38,7 @@ vi.mock("@tauri-apps/api/window", () => ({
     onCloseRequested: vi.fn(async () => () => {}),
   }),
 }));
-vi.mock("@tauri-apps/plugin-dialog", () => ({ message: vi.fn(async () => {}) }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ message: probe.message }));
 vi.mock("@codemirror/view", () => ({ EditorView: class { focus() {} dispatch = probe.editorDispatch; setState = probe.viewSetState; } }));
 vi.mock("./editor", () => ({ setEditableEffect: { of: vi.fn() }, toggleModeEffect: vi.fn() }));
 vi.mock("./images", () => ({
@@ -48,20 +51,38 @@ vi.mock("./controller", () => ({
     recover = probe.recover;
     persisted = () => ({ id: "d", revision: 0, generation: 0 });
     isDirty = () => false;
+    // A slow launch-file open (round 1, L4).
+    openPath = vi.fn(async (p: string) => {
+      probe.log.push(`openPath ${p}`);
+      await new Promise((r) => setTimeout(r, 20));
+      probe.log.push("openPath done");
+      if (probe.openFails.has(p)) throw new Error(`Could not open ${p}`);
+    });
     constructor(host: Host, ...args: unknown[]) { probe.host = host; probe.args = args; }
   },
 }));
 
-beforeAll(async () => {
-  probe.invoke.mockImplementation(async (cmd: string) => (probe.log.push(`invoke ${cmd}`), null));
+/** Boots a fresh main.ts; `take` answers take_initial_file (and may fire open-path events). */
+async function bootMain(take: () => Promise<string | null> = async () => "/d/launch.md") {
+  vi.resetModules();
+  probe.log.length = 0;
+  probe.invoke.mockReset();
+  probe.invoke.mockImplementation(async (cmd: string) => (probe.log.push(`invoke ${cmd}`), cmd === "take_initial_file" ? take() : null));
+  probe.message.mockClear();
   vi.stubGlobal("document", { getElementById: () => ({}) });
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
   try {
     await import("./main");
     await vi.waitFor(() => expect(probe.invoke).toHaveBeenCalledWith("mark_ready"));
-    expect(probe.host).toBeDefined();
   } finally {
     vi.unstubAllGlobals();
+    error.mockRestore();
   }
+}
+
+beforeAll(async () => {
+  await bootMain();
+  expect(probe.host).toBeDefined();
 });
 
 test("production Host forwards write_file's canonical path and baseline", async () => {
@@ -162,6 +183,7 @@ test("the editor adapter's setState revokes the old document's images first, the
   expect(probe.log).toEqual(["images documentReplaced", "setState"]);
   expect(probe.viewSetState).toHaveBeenLastCalledWith(s);
 });
+
 test("#18: the image host is installed and forwards to load_image / pick_image_folder", async () => {
   const h = probe.imageHost as { load(d: string, s: string, have: string | null): Promise<unknown>; pickFolder(d: string | null): Promise<unknown> };
   expect(h).toBeDefined();
@@ -169,4 +191,63 @@ test("#18: the image host is installed and forwards to load_image / pick_image_f
   probe.invoke.mockResolvedValueOnce("/d");
   await expect(h.pickFolder("/d/a.md")).resolves.toBe("/d");
   expect(probe.invoke).toHaveBeenCalledExactlyOnceWith("pick_image_folder", { doc: "/d/a.md" });
+});
+
+describe("#20: a Finder open at launch delivered twice opens once", () => {
+  const P = "/d/unreadable.md";
+  const opens = (p: string) => probe.log.filter((l) => l === `openPath ${p}`).length;
+  const errors = () => probe.message.mock.calls.filter((c) => (c as unknown[])[1] && ((c as unknown[])[1] as { kind: string }).kind === "error").length;
+  const boot = bootMain;
+  const finder = (p: string) => probe.listeners["open-path"]({ payload: p });
+  beforeAll(() => void probe.openFails.add(P));
+  afterAll(() => void probe.openFails.clear());
+
+  test("event before the answer: one open, one error sheet", async () => {
+    await boot(async () => (finder(P), P));
+    expect(opens(P)).toBe(1);
+    expect(errors()).toBe(1);
+  });
+  test("event before the answer, error already shown when the answer comes: not repeated", async () => {
+    await boot(async () => {
+      finder(P);
+      await vi.waitFor(() => expect(errors()).toBe(1));
+      return P;
+    });
+    expect(opens(P)).toBe(1);
+    expect(errors()).toBe(1);
+  });
+  test("event after the answer, while the launch open runs: dropped", async () => {
+    await boot(async () => (setTimeout(() => finder(P), 5), P));
+    await new Promise((r) => setTimeout(r, 40));
+    expect(opens(P)).toBe(1);
+    expect(errors()).toBe(1);
+  });
+  test("a later open of the same path runs again (and shows its error again)", async () => {
+    await boot(async () => (finder(P), P));
+    finder(P);
+    await vi.waitFor(() => expect(errors()).toBe(2));
+    expect(opens(P)).toBe(2);
+    finder(P);
+    await vi.waitFor(() => expect(errors()).toBe(3));
+  });
+  test("an event after the launch open finished runs (a new Finder open)", async () => {
+    await boot(async () => P);
+    finder(P);
+    await vi.waitFor(() => expect(opens(P)).toBe(2));
+  });
+  test("different paths are not merged: early event for another file and the launch file both open", async () => {
+    await boot(async () => (finder("/d/other.md"), P));
+    expect(opens("/d/other.md")).toBe(1);
+    expect(opens(P)).toBe(1);
+  });
+  test("two early events for the same path before the answer: the answer joins them (Finder opens are not merged)", async () => {
+    await boot(async () => (finder(P), finder(P), P));
+    await vi.waitFor(() => expect(errors()).toBe(2));
+    expect(opens(P)).toBe(2);
+  });
+  test("no launch file: open-path events open as usual", async () => {
+    await boot(async () => null);
+    finder("/d/a.md");
+    await vi.waitFor(() => expect(opens("/d/a.md")).toBe(1));
+  });
 });

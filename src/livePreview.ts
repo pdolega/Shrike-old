@@ -102,8 +102,15 @@ export function buildDecorations(
       to,
       enter(node) {
         const name = node.name;
-        const h = /^(?:ATX|Setext)Heading(\d)$/.exec(name);
-        if (h) setLine(node.from, HEADING[Number(h[1]) - 1], PRIO.heading);
+        const h = /^(ATX|Setext)Heading(\d)$/.exec(name);
+        if (h) {
+          const deco = HEADING[Number(h[2]) - 1];
+          // A setext heading's text can span lines; each is styled. Its underline line is syntax:
+          // no heading class (off the active line it is an empty line, the marker hidden).
+          const mark = h[1] === "Setext" ? node.node.getChild("HeaderMark") : null;
+          if (!mark) setLine(node.from, deco, PRIO.heading);
+          else eachLine(Math.max(node.from, from), Math.min(state.doc.lineAt(mark.from).from - 1, to), (l) => setLine(l, deco, PRIO.heading));
+        }
         else if (name === "FencedCode")
           eachLine(Math.max(node.from, from), Math.min(node.to, to), (l) => setLine(l, CODEBLOCK, PRIO.code));
         else if (name === "Blockquote")
@@ -122,10 +129,15 @@ export function buildDecorations(
         if (name === "TaskMarker") {
           // A checkbox is never clipped: it would cover part of the marker.
           if (node.from >= from && node.to <= to) hide(node.from, node.to, from, to, TASK[Number(taskChecked(state, node.from))]);
-        } else if (ALWAYS_HIDE.has(name)) {
-          let end = node.to;
+        } else if (ALWAYS_HIDE.has(name) || name === "CodeInfo") {
+          let start = node.from, end = node.to;
           if (name === "HeaderMark" && state.sliceDoc(end, end + 1) === " ") end++;
-          hide(node.from, end, from, to);
+          // An opening fence and its info string (```js) are hidden as one range, from whichever of
+          // the two nodes a visible range reaches (the same range twice is added once).
+          const next = name === "CodeMark" ? node.node.nextSibling : null;
+          if (next?.name === "CodeInfo") end = next.to;
+          if (name === "CodeInfo") start = node.node.prevSibling?.from ?? start;
+          hide(start, end, from, to);
         } else if (name === "Link" || name === "Image") {
           // Only inline links with a non-empty label hide syntax. Reference links and bracketed
           // text the parser calls Link (`arr[0]`, `[note]`, `foo[^1]`) stay fully visible; images

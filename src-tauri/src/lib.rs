@@ -6,6 +6,7 @@ mod menu;
 mod prompt;
 mod recovery;
 mod terminate;
+mod umask;
 
 use std::sync::Mutex;
 use std::time::Instant;
@@ -131,6 +132,8 @@ fn manage_state<R: Runtime>(
 
 pub fn run() {
     let started = Instant::now();
+    // First: no other thread exists yet (see umask::UMASK).
+    umask::init();
     let grants = Grants::default();
     let initial = std::env::args().skip(1).find(|a| !a.starts_with('-')).map(|a| grants.grant_launch(&a));
     let app = manage_state(tauri::Builder::default(), initial, grants, started)
@@ -172,6 +175,31 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+/// Runs an ignored test of this binary alone in its own process (`--exact --ignored`, one thread),
+/// with one environment variable set: for state that is per process and set once (Tauri's global
+/// runtime, the umask).
+#[cfg(test)]
+pub(crate) mod test_child {
+    use std::process::{Child, Command, Stdio};
+
+    pub fn spawn(test: &str, (key, value): (&str, &str)) -> Child {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--ignored", "--test-threads=1", "--nocapture"])
+            .env(key, value)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Waits for `child`; it must have run exactly its one test, passing.
+    pub fn check(child: Child, what: &str) {
+        let out = child.wait_with_output().unwrap();
+        let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && log.contains("1 passed"), "{what}: {log}");
+    }
 }
 
 /// Drives commands through Tauri's mock IPC with the real [`handlers`] table.
