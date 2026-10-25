@@ -7,7 +7,7 @@ import { buildImageDecorations, imageField, imageStatus } from './images';
 import type { EditorState } from '@codemirror/state';
 
 const DOC = '/d/doc.md';
-const stateOf = (text: string, path: string | null = DOC) => createEditorState(text, 'rendered', undefined, undefined, path);
+const stateOf = (text: string, path: string | null = DOC) => createEditorState(text, 'rendered', undefined, undefined, undefined, path);
 const loaded = (state: EditorState, src: string, url: string) => state.update({ effects: imageStatus.of({
   epoch: state.field(imageField).epoch, path: DOC, src, status: { ok: true, url },
 }) }).state;

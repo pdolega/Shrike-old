@@ -8,6 +8,7 @@ import { livePreview } from "./livePreview";
 import { documentPath, imagePreview } from "./images";
 import { documentIdentity, getGeneration, type Persisted } from "./bridge";
 import { agentMarksExtension } from "./agentMarks";
+import { sidecarExtension, type Entries } from "./sidecar";
 import { hugeParagraph } from "./hugeParagraph";
 
 export type ViewMode = "rendered" | "source";
@@ -45,13 +46,14 @@ export const persistedChange = (u: { state: EditorState; startState: EditorState
   getGeneration(u.state) !== getGeneration(u.startState);
 
 /** `identity` omitted = a new document (fresh id, revision 0). `onDocChanged`: after any
- *  persisted change (text or payload). `path`: the document's canonical path (null: Untitled),
- *  the base of its images (#18). */
+ *  persisted change (text or payload). `sidecar`: the #13 entries loaded with the text. `path`:
+ *  the document's canonical path (null: Untitled), the base of its images (#18). */
 export function createEditorState(
   text: string,
   mode: ViewMode,
   onDocChanged?: () => void,
   identity?: Persisted,
+  sidecar?: Entries,
   path: string | null = null,
 ): EditorState {
   return EditorState.create({
@@ -60,6 +62,7 @@ export function createEditorState(
       documentIdentity(identity),
       history(),
       agentMarksExtension, // after history(): its undo/redo inverts the marks too
+      sidecarExtension(sidecar), // likewise for the #13 entries
       documentPath(path), // #18: outside the mode compartment, so ⌘/ keeps it
       keymap.of(editorKeymap),
       EditorView.lineWrapping,

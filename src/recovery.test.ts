@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { EditorState, TransactionSpec } from "@codemirror/state";
-import { undo } from "@codemirror/commands";
+import { redo, undo } from "@codemirror/commands";
 import { applyChanges, getIdentity, getPersisted, payloadChanged } from "./bridge";
 import { Autosave, SNAPSHOT_INTERVAL_MS, type Committed, type SnapshotStore } from "./autosave";
 import { DocumentController, type ExternalChoice, type Host, type SaveChoice, type Snapshot } from "./controller";
 import { EditorView, type ViewUpdate } from "@codemirror/view";
 import { persistedChange } from "./editor";
+import { addEntry, getEntries, removeEntry, updateEntry, type Entries, type SidecarRead } from "./sidecar";
 
 // End to end over the controller, the scheduler and a model of recovery.rs's store. "Forced
 // termination" = a run abandoned without the clean-exit path; "relaunch" = a new run (new store
@@ -15,6 +16,9 @@ import { persistedChange } from "./editor";
  *  recovery dir. */
 class Disk {
   files: Record<string, string> = {};
+  /** Sidecars (#13) by document path, modelling sidecar.rs: entries plus the markdown they were
+   *  written with (another text = stale), or a file this build can't read. */
+  sidecars: Record<string, { entries: Entries; text: string } | "unreadable" | "newer"> = {};
   versions: Record<string, number> = {};
   snapshots = new Map<string, Snapshot & { savedAt: number }>();
   private clock = 0;
@@ -79,6 +83,10 @@ type Opts = {
   /** The user's answer to the recovery prompt: Recover (default) or not. */
   recover?: boolean;
   writeFails?: boolean;
+  /** The text is written, the sidecar write fails (sidecar.rs reports `sidecarError`). */
+  sidecarFails?: boolean;
+  /** Runs inside readFile before it completes. */
+  duringRead?: () => void;
   /** Runs inside writeFile before it completes (awaited). */
   duringWrite?: () => Promise<void> | void;
 };
@@ -89,10 +97,18 @@ function launch(disk: Disk, opts: Opts = {}) {
   const host: Host = {
     readFile: vi.fn(async (p: string) => {
       await Promise.resolve();
+      opts.duringRead?.();
       if (!(p in disk.files)) throw `Could not read ${p}`;
-      return { text: disk.files[p], baseline: disk.stamp(p) };
+      const sc = disk.sidecars[p];
+      const sidecar: SidecarRead =
+        sc === undefined ? { status: "none" }
+        : sc === "unreadable" ? { status: "unreadable", reason: "it is not a JSON object" }
+        : sc === "newer" ? { status: "newer", version: 2 }
+        : sc.text === disk.files[p] ? { status: "loaded", entries: structuredClone(sc.entries) }
+        : { status: "stale" };
+      return { text: disk.files[p], baseline: disk.stamp(p), sidecar };
     }),
-    writeFile: vi.fn(async (p: string, c: string, baseline: string | null) => {
+    writeFile: vi.fn(async (p: string, c: string, baseline: string | null, entries: Entries) => {
       await Promise.resolve();
       await opts.duringWrite?.();
       if (opts.writeFails) throw `Could not save ${p}`;
@@ -101,7 +117,18 @@ function launch(disk: Disk, opts: Opts = {}) {
         if (disk.stamp(p) !== baseline) return { status: "changed" as const };
       }
       disk.write(p, c);
-      return { status: "saved" as const, path: p, baseline: disk.stamp(p) };
+      const saved = { status: "saved" as const, path: p, baseline: disk.stamp(p) };
+      // Then the sidecar, as sidecar::write does.
+      const sc = disk.sidecars[p];
+      const ours = sc === undefined || typeof sc === "object";
+      if (entries.length === 0) {
+        if (ours) delete disk.sidecars[p];
+        return saved;
+      }
+      if (!ours) return { ...saved, sidecarError: `The sidecar of ${p} was not replaced: ${sc}.` };
+      if (opts.sidecarFails) return { ...saved, sidecarError: `Could not save the sidecar of ${p}: disk full` };
+      disk.sidecars[p] = { entries: structuredClone(entries), text: c };
+      return saved;
     }),
     pickOpenPath: vi.fn(async () => null),
     pickSavePath: vi.fn(async () => "/new.md"),
@@ -134,6 +161,9 @@ function launch(disk: Disk, opts: Opts = {}) {
   };
   const type = (text: string) => dispatch({ changes: { from: state.doc.length, insert: text }, userEvent: "input.type" });
   const undoOnce = () => undo({ state, dispatch: (tr) => dispatch(tr) });
+  const redoOnce = () => redo({ state, dispatch: (tr) => dispatch(tr) });
+  /** The #13 API, as #14/#16 will call it (through the view's dispatch). */
+  const view = { get state() { return state; }, dispatch: (spec: TransactionSpec) => dispatch(spec) };
   const text = () => state.doc.toString();
   const exit = vi.fn(async () => {});
   const quit = () => c.closeAndQuit(exit);
@@ -142,7 +172,7 @@ function launch(disk: Disk, opts: Opts = {}) {
     await vi.advanceTimersByTimeAsync(SNAPSHOT_INTERVAL_MS);
     await autosave.idle();
   };
-  return { c, host, store, autosave, dispatch, type, undoOnce, text, quit, exit, tick, getState: () => state };
+  return { c, host, store, autosave, dispatch, type, undoOnce, redoOnce, view, text, quit, exit, tick, getState: () => state };
 }
 
 /** A gate: `wait` resolves once `open` is called. */
@@ -889,5 +919,410 @@ describe("adoption (verification V-01)", () => {
       expect(next.text()).toBe("crashed work");
       expect(err).toHaveBeenCalled();
     } finally { err.mockRestore(); }
+  });
+});
+
+describe("sidecar (#13)", () => {
+  /** A test-only entry kind: the generic layer never interprets it. */
+  const KIND = "test-kind";
+  type Run = ReturnType<typeof launch>;
+  const add = (run: Run, from: number, to: number, data: unknown = "d") => addEntry(run.view, { kind: KIND, v: 1, from, to, data })!;
+  const stored = (disk: Disk, p: string) => {
+    const sc = disk.sidecars[p];
+    return typeof sc === "object" ? sc.entries.map((e) => [e.from, e.to, e.data]) : sc;
+  };
+  const ranges = (run: Run) => getEntries(run.getState()).map((e) => [e.from, e.to, e.data]);
+  const entry = (from: number, to: number, data: unknown) => ({ id: `e${from}`, kind: KIND, v: 1, from, to, data });
+
+  /** /a.md with "Hello" and a sidecar entry over "ell", opened. */
+  async function opened(opts: Opts = {}) {
+    const disk = new Disk();
+    disk.files["/a.md"] = "Hello";
+    disk.sidecars["/a.md"] = { entries: [entry(1, 4, "kept")], text: "Hello" };
+    const run = launch(disk, opts);
+    await run.c.openPath("/a.md");
+    return { disk, run };
+  }
+
+  test("Open restores the entries from disk, clean", async () => {
+    const { run } = await opened();
+    expect(ranges(run)).toEqual([[1, 4, "kept"]]);
+    expect(run.c.isDirty()).toBe(false);
+  });
+
+  test("a sidecar-only change is dirty and saved: text, then sidecar; clean after", async () => {
+    const { disk, run } = await opened();
+    add(run, 0, 1, "new");
+    expect(run.text()).toBe("Hello");
+    expect(run.c.isDirty()).toBe(true);
+    expect(run.c.title()).toBe("a.md •");
+    expect(await run.c.save()).toBe(true);
+    expect(run.host.writeFile).toHaveBeenLastCalledWith("/a.md", "Hello", expect.any(String), getEntries(run.getState()));
+    expect(stored(disk, "/a.md")).toEqual([[1, 4, "kept"], [0, 1, "new"]]);
+    expect(run.c.isDirty()).toBe(false);
+  });
+
+  test("quitting can't silently lose sidecar-only changes when the markdown is unchanged", async () => {
+    // Cancel: no exit, still dirty.
+    let { disk, run } = await opened({ choice: "cancel" });
+    updateEntry(run.view, getEntries(run.getState())[0].id, { data: "changed" });
+    expect(await run.quit()).toBe(false);
+    expect(run.host.askSaveChanges).toHaveBeenCalledTimes(1);
+    expect(run.exit).not.toHaveBeenCalled();
+    // Save: the sidecar is written before exiting.
+    ({ disk, run } = await opened({ choice: "save" }));
+    updateEntry(run.view, getEntries(run.getState())[0].id, { data: "changed" });
+    expect(await run.quit()).toBe(true);
+    expect(stored(disk, "/a.md")).toEqual([[1, 4, "changed"]]);
+    expect(run.exit).toHaveBeenCalledTimes(1);
+    // Save, but the sidecar write fails: not saved, no exit.
+    ({ disk, run } = await opened({ choice: "save", sidecarFails: true }));
+    removeEntry(run.view, getEntries(run.getState())[0].id);
+    add(run, 0, 5, "x");
+    expect(await run.quit()).toBe(false);
+    expect(run.exit).not.toHaveBeenCalled();
+    expect(run.c.isDirty()).toBe(true);
+    expect(stored(disk, "/a.md")).toEqual([[1, 4, "kept"]]);
+  });
+
+  test("a sidecar-only change is snapshotted, and a crash recovers it", async () => {
+    const { disk, run } = await opened();
+    add(run, 0, 1, "unsaved");
+    await run.tick();
+    const snap = disk.snapshots.get(getIdentity(run.getState()).id)!;
+    expect(snap.text).toBe("Hello");
+    expect((snap.extra as { sidecar: Entries }).sidecar.map((e) => e.data)).toEqual(["kept", "unsaved"]);
+    const next = launch(disk);
+    expect(await next.c.recover()).toBe(true);
+    expect(ranges(next)).toEqual([[1, 4, "kept"], [0, 1, "unsaved"]]);
+    expect(next.c.isDirty()).toBe(true);
+  });
+
+  test("recovery installs the snapshot's entries, not the sidecar on disk", async () => {
+    const { disk, run } = await opened();
+    removeEntry(run.view, getEntries(run.getState())[0].id);
+    run.type("!");
+    await run.tick();
+    // Meanwhile the disk sidecar holds other entries.
+    disk.sidecars["/a.md"] = { entries: [entry(0, 2, "disk")], text: "Hello" };
+    const next = launch(disk);
+    expect(await next.c.recover()).toBe(true);
+    expect(next.text()).toBe("Hello!");
+    expect(ranges(next)).toEqual([]);
+    expect(await next.c.save()).toBe(true);
+    expect(disk.sidecars["/a.md"]).toBeUndefined(); // the recovered (empty) state was saved
+  });
+
+  test("a pre-#13 snapshot (extra: null) and a malformed payload recover with no entries", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    for (const extra of [null, { sidecar: "nonsense" }, { sidecar: [{ id: "x", kind: KIND, v: 1, from: 0, to: 99, data: 1 }] }]) {
+      const disk = new Disk();
+      disk.files["/a.md"] = "Hello";
+      disk.sidecars["/a.md"] = { entries: [entry(1, 4, "disk")], text: "Hello" };
+      const id = crypto.randomUUID();
+      disk.snapshots.set(id, { id, revision: 1, generation: 1, text: "Hello", format: { bom: false, eol: "\n", mixed: false }, path: "/a.md", baseline: disk.stamp("/a.md"), extra, savedAt: 1 });
+      const next = launch(disk);
+      expect(await next.c.recover()).toBe(true);
+      expect(ranges(next)).toEqual([]);
+    }
+    warn.mockRestore();
+  });
+
+  test("undo/redo across a sidecar change never wrongly clears or resurrects dirty", async () => {
+    const { run } = await opened();
+    add(run, 0, 1);
+    expect(run.c.isDirty()).toBe(true);
+    run.undoOnce();
+    expect(run.c.isDirty()).toBe(false); // back to the saved state
+    run.redoOnce();
+    expect(run.c.isDirty()).toBe(true);
+    expect(await run.c.save()).toBe(true);
+    run.undoOnce(); // now the saved state has the entry: undoing it is a change
+    expect(run.c.isDirty()).toBe(true);
+    run.redoOnce();
+    expect(run.c.isDirty()).toBe(false);
+  });
+
+  test("undo across text + sidecar: deleting an entry's text and undoing is clean again", async () => {
+    const { run } = await opened();
+    run.dispatch({ changes: { from: 0, to: 5 }, userEvent: "delete" });
+    expect(ranges(run)).toEqual([]);
+    expect(run.c.isDirty()).toBe(true);
+    run.undoOnce();
+    expect(run.text()).toBe("Hello");
+    expect(ranges(run)).toEqual([[1, 4, "kept"]]);
+    expect(run.c.isDirty()).toBe(false);
+    // Typing then undoing, with an entry change in between, lands on the saved state only at the end.
+    run.type("!");
+    add(run, 0, 1);
+    run.undoOnce();
+    expect(run.c.isDirty()).toBe(true); // "!" still there
+    run.undoOnce();
+    expect(run.c.isDirty()).toBe(false);
+  });
+
+  test("undo of a sidecar-only change back to clean drops its snapshot", async () => {
+    const { disk, run } = await opened();
+    add(run, 0, 1);
+    await run.tick();
+    expect(disk.snapshots.size).toBe(1);
+    run.undoOnce(); // generation bumps: the scheduler runs and finds it clean
+    await run.tick();
+    expect(disk.snapshots.size).toBe(0);
+  });
+
+  test("Reload restores the sidecar from disk", async () => {
+    const { disk, run } = await opened({ external: "reload" });
+    add(run, 0, 1, "mine");
+    disk.external("/a.md", "Howdy");
+    disk.sidecars["/a.md"] = { entries: [entry(0, 3, "theirs")], text: "Howdy" };
+    expect(await run.c.save()).toBe(false);
+    expect(run.text()).toBe("Howdy");
+    expect(ranges(run)).toEqual([[0, 3, "theirs"]]);
+    expect(run.c.isDirty()).toBe(false);
+  });
+
+  test("Save As writes the sidecar at the new path; the old one is untouched", async () => {
+    const { disk, run } = await opened();
+    add(run, 0, 1, "added");
+    expect(await run.c.saveAs()).toBe(true);
+    expect(run.c.path).toBe("/new.md");
+    expect(stored(disk, "/new.md")).toEqual([[1, 4, "kept"], [0, 1, "added"]]);
+    expect(stored(disk, "/a.md")).toEqual([[1, 4, "kept"]]);
+  });
+
+  test("Untitled: entries live in memory; the first save writes them beside the chosen path", async () => {
+    const disk = new Disk();
+    const run = launch(disk);
+    run.type("abc");
+    add(run, 0, 3);
+    expect(await run.c.save()).toBe(true);
+    expect(stored(disk, "/new.md")).toEqual([[0, 3, "d"]]);
+  });
+
+  test("removing every entry and saving removes the sidecar", async () => {
+    const { disk, run } = await opened();
+    removeEntry(run.view, getEntries(run.getState())[0].id);
+    expect(run.c.isDirty()).toBe(true);
+    expect(await run.c.save()).toBe(true);
+    expect(disk.sidecars["/a.md"]).toBeUndefined();
+  });
+
+  test("missing sidecar: no entries; a text-only save writes none", async () => {
+    const disk = new Disk();
+    disk.files["/a.md"] = "Hello";
+    const run = launch(disk);
+    await run.c.openPath("/a.md");
+    expect(ranges(run)).toEqual([]);
+    run.type("!");
+    expect(await run.c.save()).toBe(true);
+    expect(disk.sidecars["/a.md"]).toBeUndefined();
+  });
+
+  test("stale sidecar (markdown edited elsewhere): no entries, replaced on the next save", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const disk = new Disk();
+    disk.files["/a.md"] = "Hello, edited elsewhere";
+    disk.sidecars["/a.md"] = { entries: [entry(1, 4, "old")], text: "Hello" };
+    const run = launch(disk);
+    await run.c.openPath("/a.md");
+    expect(ranges(run)).toEqual([]);
+    expect(run.c.isDirty()).toBe(false);
+    run.type("!");
+    expect(await run.c.save()).toBe(true);
+    expect(disk.sidecars["/a.md"]).toBeUndefined();
+    warn.mockRestore();
+  });
+
+  for (const bad of ["unreadable", "newer"] as const) {
+    test(`${bad} sidecar: no entries; left untouched; saving entries fails, stays dirty, text and baseline refreshed`, async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const disk = new Disk();
+      disk.files["/a.md"] = "Hello";
+      disk.sidecars["/a.md"] = bad;
+      const run = launch(disk);
+      await run.c.openPath("/a.md");
+      expect(ranges(run)).toEqual([]);
+      run.type("!");
+      expect(await run.c.save()).toBe(true); // no entries: the file is left alone
+      expect(disk.sidecars["/a.md"]).toBe(bad);
+      add(run, 0, 1);
+      run.type("?");
+      expect(await run.c.save()).toBe(false);
+      expect(disk.files["/a.md"]).toBe("Hello!?"); // the text was written
+      expect(disk.sidecars["/a.md"]).toBe(bad); // never overwritten
+      expect(run.c.isDirty()).toBe(true);
+      expect(run.host.showError).toHaveBeenLastCalledWith("Sidecar not saved", expect.stringContaining("not replaced"));
+      // The #10 baseline is the written text's: the next save is no false conflict.
+      run.undoOnce(); // drop the entry ("?" was its own step, so undo twice)
+      run.undoOnce();
+      run.undoOnce();
+      expect(getEntries(run.getState())).toEqual([]);
+      expect(await run.c.save()).toBe(true);
+      expect(run.host.askExternalChange).not.toHaveBeenCalled();
+      expect(run.c.isDirty()).toBe(false);
+      warn.mockRestore();
+    });
+  }
+
+  test("an entry change during a Reload's read is kept (not what the user chose to drop)", async () => {
+    const disk = new Disk();
+    disk.files["/a.md"] = "Hello";
+    let changeOnRead = false;
+    let run!: Run;
+    run = launch(disk, { external: "reload", duringRead: () => void (changeOnRead && (changeOnRead = false, add(run, 0, 1, "late"))) });
+    await run.c.openPath("/a.md");
+    run.type("!");
+    disk.external("/a.md", "Howdy");
+    changeOnRead = true;
+    expect(await run.c.save()).toBe(false);
+    expect(run.text()).toBe("Hello!");
+    expect(ranges(run)).toEqual([[0, 1, "late"]]);
+    expect(run.host.showError).toHaveBeenLastCalledWith("File not reloaded", expect.any(String));
+  });
+
+  test("text written but sidecar not: snapshot kept and re-committed with the new baseline; next save writes both", async () => {
+    const flags: Opts = { sidecarFails: true };
+    const disk = new Disk();
+    disk.files["/a.md"] = "Hello";
+    const run = launch(disk, flags);
+    await run.c.openPath("/a.md");
+    add(run, 0, 1);
+    await run.tick();
+    const id = getIdentity(run.getState()).id;
+    const before = disk.snapshots.get(id)!.generation;
+    expect(await run.c.save()).toBe(false);
+    expect(run.c.isDirty()).toBe(true);
+    const snap = disk.snapshots.get(id)!;
+    expect(snap.generation).toBeGreaterThan(before);
+    expect(snap.baseline).toBe(disk.stamp("/a.md"));
+    // Undoing back to what was loaded is still dirty: the sidecar on disk is unknown.
+    run.undoOnce();
+    expect(getEntries(run.getState())).toEqual([]);
+    expect(run.c.isDirty()).toBe(true);
+    run.redoOnce();
+    flags.sidecarFails = false;
+    expect(await run.c.save()).toBe(true);
+    expect(run.c.isDirty()).toBe(false);
+    expect(stored(disk, "/a.md")).toEqual([[0, 1, "d"]]);
+    expect(disk.snapshots.size).toBe(0);
+  });
+
+  test("Don't Save discards sidecar-only changes with the text", async () => {
+    const { disk, run } = await opened({ choice: "discard" });
+    add(run, 0, 1);
+    await run.tick();
+    expect(await run.c.newDocument()).toBeUndefined();
+    expect(ranges(run)).toEqual([]);
+    expect(stored(disk, "/a.md")).toEqual([[1, 4, "kept"]]);
+    expect(disk.snapshots.size).toBe(0);
+  });
+
+  for (const saveAs of [true, false]) {
+    test(`R2-01: ${saveAs ? "Save As" : "Save"} refreshes recovery metadata after a sidecar-only edit during the write`, async () => {
+      const disk = new Disk();
+      disk.files["/a.md"] = "Hello";
+      const original = { id: "e", kind: KIND, v: 1, from: 1, to: 4, data: "old" };
+      disk.sidecars["/a.md"] = { entries: [original], text: "Hello" };
+      let during = true;
+      let run!: Run;
+      run = launch(disk, {
+        duringWrite: async () => {
+          if (!during) return;
+          during = false;
+          updateEntry(run.view, "e", { data: "late" });
+          await run.tick();
+        },
+      });
+      await run.c.openPath("/a.md");
+      updateEntry(run.view, "e", { data: "saving" });
+      expect(await (saveAs ? run.c.saveAs() : run.c.save())).toBe(true);
+      expect(run.c.isDirty()).toBe(true);
+      // Crash immediately: no further scheduler interval.
+      const next = launch(disk);
+      expect(await next.c.recover()).toBe(true);
+      const destination = saveAs ? "/new.md" : "/a.md";
+      expect(next.c.path).toBe(destination);
+      expect(getEntries(next.getState())[0].data).toBe("late");
+      expect(await next.c.save()).toBe(true);
+      expect(next.host.askExternalChange).not.toHaveBeenCalled();
+      expect(stored(disk, destination)).toEqual([[1, 4, "late"]]);
+      if (saveAs) expect(disk.sidecars["/a.md"]).toEqual({ entries: [original], text: "Hello" });
+    });
+  }
+
+  test("R2: failed sidecar Save As then undo stays dirty, blocks quit, and recovers at the written path", async () => {
+    const disk = new Disk();
+    disk.files["/a.md"] = "Hello";
+    const run = launch(disk, { sidecarFails: true, choice: "cancel" });
+    await run.c.openPath("/a.md");
+    add(run, 1, 4, "pending");
+    await run.tick();
+    expect(await run.c.saveAs()).toBe(false);
+    run.undoOnce();
+    expect(getEntries(run.getState())).toEqual([]);
+    expect(run.c.isDirty()).toBe(true);
+    expect(await run.quit()).toBe(false);
+    expect(run.exit).not.toHaveBeenCalled();
+    expect(run.host.askSaveChanges).toHaveBeenCalledOnce();
+    await run.tick();
+    const next = launch(disk);
+    expect(await next.c.recover()).toBe(true);
+    expect(next.c.path).toBe("/new.md");
+    expect(getEntries(next.getState())).toEqual([]);
+    expect(next.c.isDirty()).toBe(true);
+    expect(await next.c.save()).toBe(true);
+    expect(next.host.askExternalChange).not.toHaveBeenCalled();
+    expect(next.c.isDirty()).toBe(false);
+  });
+
+  for (const reload of [false, true]) {
+    test(`R4-03: ${reload ? "Reload" : "Open"} validates sidecar offsets against the decoded text (BOM, CRLF)`, async () => {
+      const disk = new Disk();
+      const raw = "\uFEFFA\r\nB"; // 5 raw units, 3 in the editor
+      const good = { id: "good", kind: KIND, v: 1, from: 0, to: 3, data: "kept" };
+      const bad = { ...good, id: "past-end", to: 4 };
+      const run = launch(disk, { external: "reload" });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      if (reload) {
+        disk.files["/a.md"] = "old";
+        await run.c.openPath("/a.md");
+        run.type("!");
+        disk.external("/a.md", raw);
+      } else disk.files["/a.md"] = raw;
+      disk.sidecars["/a.md"] = { entries: [good, bad], text: raw };
+      if (reload) expect(await run.c.save()).toBe(false);
+      else await run.c.openPath("/a.md");
+      expect(run.text()).toBe("A\nB");
+      expect(getEntries(run.getState())).toEqual([good]);
+      warn.mockRestore();
+    });
+  }
+
+  test("R4-03: recover drops an entry exactly one offset past the snapshot text", async () => {
+    const disk = new Disk();
+    const id = crypto.randomUUID();
+    const good = { id: "good", kind: KIND, v: 1, from: 0, to: 3, data: "kept" };
+    const extra = { sidecar: [good, { ...good, id: "past-end", to: 4 }] };
+    disk.snapshots.set(id, { id, revision: 1, generation: 1, text: "abc", format: { bom: false, eol: "\n", mixed: false }, path: null, baseline: null, extra, savedAt: 1 });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const next = launch(disk);
+    expect(await next.c.recover()).toBe(true);
+    expect(getEntries(next.getState())).toEqual([good]);
+    warn.mockRestore();
+  });
+
+  test("an entry change during a slow Open read asks again (it wasn't what the user agreed to drop)", async () => {
+    const disk = new Disk();
+    disk.files["/a.md"] = "Hello";
+    disk.files["/b.md"] = "Bye";
+    let changeOnRead = false;
+    let run!: Run;
+    run = launch(disk, { choice: "discard", duringRead: () => void (changeOnRead && (changeOnRead = false, add(run, 0, 1))) });
+    await run.c.openPath("/a.md");
+    changeOnRead = true;
+    await run.c.openPath("/b.md");
+    expect(run.host.askSaveChanges).toHaveBeenCalledTimes(1);
+    expect(run.text()).toBe("Bye");
   });
 });

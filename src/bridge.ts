@@ -40,6 +40,9 @@ export interface EditTarget {
   isBusy(): boolean;
 }
 
+/** What editor commands outside the bridge need: the current state and a dispatch. */
+export type ViewTarget = Pick<EditTarget, "state" | "dispatch">;
+
 export const AGENT_USER_EVENT = "input.mcp";
 
 // Lives in the editor state, so the revision moves with the doc in the same transaction:

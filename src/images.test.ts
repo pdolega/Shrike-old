@@ -32,7 +32,7 @@ import {
 const DOC_PATH = "/d/notes/doc.md";
 
 function stateOf(doc: string, { path = DOC_PATH as string | null, sel = 0 } = {}) {
-  return createEditorState(doc, "rendered", undefined, undefined, path).update({ selection: { anchor: sel } }).state;
+  return createEditorState(doc, "rendered", undefined, undefined, undefined, path).update({ selection: { anchor: sel } }).state;
 }
 type Img = { from: number; to: number; src: string; alt: string };
 function images(state: EditorState): Img[] {
@@ -215,7 +215,7 @@ describe("decorations", () => {
 describe("source view and view toggles", () => {
   test("source view has no image list and no image decorations; ⌘/ back restores them, path kept", () => {
     const doc = "![a](a.png)\n";
-    let s = createEditorState(doc, "source", undefined, undefined, DOC_PATH);
+    let s = createEditorState(doc, "source", undefined, undefined, undefined, DOC_PATH);
     expect(getMode(s)).toBe("source");
     expect(s.field(imageField, false)).toBeUndefined();
     s = s.update({ effects: toggleModeEffect(s) }).state;

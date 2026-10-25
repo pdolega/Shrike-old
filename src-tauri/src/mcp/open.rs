@@ -92,12 +92,14 @@ pub fn check_and_open_with(raw: &str, between: impl FnOnce(&Path)) -> Result<Che
     Ok(CheckedFile { canonical, other_links, file })
 }
 
-/// What the webview loads: the canonical path, the text, and the #10 baseline of the file read.
-#[derive(Debug, PartialEq, Eq)]
+/// What the webview loads: the canonical path, the text, the #10 baseline of the file read, and
+/// its #13 sidecar (beside the canonical path, as `files::read_checked` reads it).
+#[derive(Debug, PartialEq)]
 pub struct Opened {
     pub path: PathBuf,
     pub text: String,
     pub baseline: String,
+    pub sidecar: crate::sidecar::SidecarRead,
 }
 
 /// Step 5: read from the checked descriptor (never by path), at most 16 MiB + 1 bytes, 10 s.
@@ -109,16 +111,18 @@ pub async fn read_checked(f: CheckedFile) -> Result<Opened, ToolError> {
 async fn read_checked_within(f: CheckedFile, limit: std::time::Duration, between: impl FnOnce() + Send + 'static) -> Result<Opened, ToolError> {
     let CheckedFile { canonical, file, .. } = f;
     let shown = canonical.display().to_string();
-    let task = tokio::task::spawn_blocking(move || -> std::io::Result<(Vec<u8>, String)> {
+    let doc = canonical.clone();
+    let task = tokio::task::spawn_blocking(move || -> std::io::Result<(Vec<u8>, String, crate::sidecar::SidecarRead)> {
         // The #10 baseline first, then the read (as files::read_checked): a write racing the read
         // leaves the baseline older than the file, so the next save asks instead of overwriting.
         let baseline = crate::files::baseline(&file.metadata()?);
         between();
         let mut bytes = Vec::new();
         (&file).take(FILE_MAX + 1).read_to_end(&mut bytes)?;
-        Ok((bytes, baseline))
+        let sidecar = crate::sidecar::read_beside(&doc, &bytes);
+        Ok((bytes, baseline, sidecar))
     });
-    let (bytes, baseline) = match tokio::time::timeout(limit, task).await {
+    let (bytes, baseline, sidecar) = match tokio::time::timeout(limit, task).await {
         Err(_) => return Err(err(ErrorCode::OpenFailed, format!("Reading {shown} timed out"))),
         Ok(Err(e)) => return Err(ToolError::internal(e)),
         Ok(Ok(Err(e))) => return Err(err(ErrorCode::OpenFailed, format!("Could not read {shown}: {e}"))),
@@ -128,7 +132,7 @@ async fn read_checked_within(f: CheckedFile, limit: std::time::Duration, between
         return Err(err(ErrorCode::TooLarge, format!("{shown} is larger than 16 MiB")));
     }
     let text = String::from_utf8(bytes).map_err(|_| err(ErrorCode::OpenFailed, format!("{shown} is not valid UTF-8 text")))?;
-    Ok(Opened { path: canonical, text, baseline })
+    Ok(Opened { path: canonical, text, baseline, sidecar })
 }
 
 /// Exact-path grant lookups and MCP grants (#6), behind a trait so tests use a plain table.
@@ -207,6 +211,7 @@ async fn admit_open_with(
     args.insert("path".into(), read.path.to_string_lossy().into_owned().into());
     args.insert("text".into(), Value::String(read.text));
     args.insert("baseline".into(), Value::String(read.baseline));
+    args.insert("sidecar".into(), serde_json::to_value(&read.sidecar).map_err(ToolError::internal)?);
     Ok(Admitted { op: Op::OpenFile, args: Value::Object(args) })
 }
 
@@ -323,6 +328,7 @@ mod tests {
         let r = read_checked(f).await.unwrap();
         assert_eq!((r.path, r.text.as_str()), (notes.clone(), "original"));
         assert!(!r.baseline.is_empty());
+        assert_eq!(r.sidecar, crate::sidecar::SidecarRead::None);
         // Grows past the cap after the check → too_large; invalid UTF-8 → open_failed.
         std::fs::write(dir.join("g.md"), "x").unwrap();
         let f = check_and_open(s(&dir.join("g.md"))).unwrap();
@@ -396,6 +402,7 @@ mod tests {
         assert_eq!(job.args["path"], s(&dir.join("real.md")));
         assert_eq!(job.args["text"], "real");
         assert!(job.args["baseline"].is_string());
+        assert_eq!(job.args["sidecar"], serde_json::json!({ "status": "none" }));
         assert!(grants.is_granted(&dir.join("real.md")));
         // Already granted → no sheet.
         let n = p.count();
@@ -535,5 +542,21 @@ mod tests {
         let result = admit_open(1, &team(), s(&dir.join("missing.md")), &c, Arc::new(Grants::default()), CancellationToken::new()).await;
         assert_eq!(result.unwrap_err().code, ErrorCode::OpenFailed);
         assert_eq!(LAST_CHECK_LIMIT.with(|l| l.get()), Some(Duration::from_secs(10)));
+    }
+
+    /// #13: the job carries the sidecar beside the canonical target (not the link), for the bytes read.
+    #[tokio::test]
+    async fn open_job_carries_the_sidecar_of_the_canonical_path() {
+        let (_d, dir) = dir();
+        std::fs::write(dir.join("real.md"), "real").unwrap();
+        symlink(dir.join("real.md"), dir.join("link.md")).unwrap();
+        let entries = vec![serde_json::json!({ "id": "e", "kind": "test", "v": 1, "from": 0, "to": 4, "data": null })];
+        crate::sidecar::write(&dir.join(".real.md.shrike.json"), &entries, b"real", 0o644).unwrap();
+        crate::sidecar::write(&dir.join(".link.md.shrike.json"), &[serde_json::json!({ "id": "wrong" })], b"real", 0o644).unwrap();
+        let grants = Arc::new(Grants::default());
+        grants.grant_mcp(&dir.join("real.md"));
+        let (c, _p) = consent();
+        let job = admit_open(1, &team(), s(&dir.join("link.md")), &c, grants, CancellationToken::new()).await.unwrap();
+        assert_eq!(job.args["sidecar"], serde_json::json!({ "status": "loaded", "entries": entries }));
     }
 }

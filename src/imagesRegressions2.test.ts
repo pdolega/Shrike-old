@@ -8,7 +8,7 @@ const png = (key: string): ImageFile => ({ key, mime: 'image/png', bytes: new Ui
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 function viewOf(doc: string) {
   const view = {
-    state: createEditorState(doc, 'rendered', undefined, undefined, '/d/doc.md'),
+    state: createEditorState(doc, 'rendered', undefined, undefined, undefined, '/d/doc.md'),
     visibleRanges: [{ from: 0, to: doc.length }],
     dispatch(spec: unknown) { view.state = view.state.update(spec as never).state; },
   };

@@ -6,23 +6,24 @@ function setup() {
   return { backend, host: fileHost(backend as unknown as Invoke) };
 }
 
-test("writeFile forwards path + contents + baseline and resolves to what write_file returns", async () => {
+test("writeFile forwards path + contents + baseline + sidecar entries and resolves to what write_file returns", async () => {
   const { backend, host } = setup();
   const saved = { status: "saved", path: "/d/real.md", baseline: "b2" };
   backend.mockResolvedValueOnce(saved);
-  await expect(host.writeFile("/d/notes.md", "new", "b1")).resolves.toEqual(saved);
-  expect(backend).toHaveBeenCalledExactlyOnceWith("write_file", { path: "/d/notes.md", contents: "new", baseline: "b1" });
+  const sidecar = [{ id: "e", kind: "test", v: 1, from: 0, to: 1, data: { k: 1 } }];
+  await expect(host.writeFile("/d/notes.md", "new", "b1", sidecar)).resolves.toEqual(saved);
+  expect(backend).toHaveBeenCalledExactlyOnceWith("write_file", { path: "/d/notes.md", contents: "new", baseline: "b1", sidecar });
   backend.mockResolvedValueOnce({ status: "changed" });
-  await expect(host.writeFile("/d/notes.md", "new", "b1")).resolves.toEqual({ status: "changed" });
+  await expect(host.writeFile("/d/notes.md", "new", "b1", [])).resolves.toEqual({ status: "changed" });
   backend.mockResolvedValueOnce(saved);
-  await host.writeFile("/d/notes.md", "new", null);
-  expect(backend).toHaveBeenLastCalledWith("write_file", { path: "/d/notes.md", contents: "new", baseline: null });
+  await host.writeFile("/d/notes.md", "new", null, []);
+  expect(backend).toHaveBeenLastCalledWith("write_file", { path: "/d/notes.md", contents: "new", baseline: null, sidecar: [] });
 });
 
 test("writeFile rejects when write_file rejects (never resolves as saved)", async () => {
   const { backend, host } = setup();
   backend.mockRejectedValueOnce("Could not save /d/notes.md: disk full");
-  await expect(host.writeFile("/d/notes.md", "new", null)).rejects.toBe("Could not save /d/notes.md: disk full");
+  await expect(host.writeFile("/d/notes.md", "new", null, [])).rejects.toBe("Could not save /d/notes.md: disk full");
 });
 
 test("readFile forwards the path and passes text and errors through", async () => {

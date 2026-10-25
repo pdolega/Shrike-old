@@ -3,21 +3,27 @@ import { createEditorState, getMode } from "./editor";
 import { getPersisted, metadataChanged, type Persisted } from "./bridge";
 import { clearAgentMarks, hasAgentMarks, liveMarkIds, marksOfIds, retireAgentMarks } from "./agentMarks";
 import { DEFAULT_FORMAT, decode, encode, type FileFormat } from "./doc";
+import { entriesEqual, entriesFromDisk, getEntries, parseEntries, type Entries, type SidecarRead } from "./sidecar";
 import { setDocumentPath } from "./images";
 
 export type SaveChoice = "save" | "discard" | "cancel";
 export type ExternalChange = "changed" | "deleted";
 export type ExternalChoice = "overwrite" | "reload" | "cancel";
 
-/** `baseline`: opaque file identity + modification state (Rust), handed back on the next save. */
+/** `baseline`: opaque file identity + modification state (Rust), handed back on the next save.
+ *  `sidecar`: what was found beside the file (#13); absent = none. */
 export interface Loaded {
   text: string;
   baseline: string;
+  sidecar?: SidecarRead;
 }
 
-/** `saved`: the document's new path (realpath of the written file) and its baseline. Otherwise the
- *  file no longer matched the baseline the save was given, and nothing was written. */
-export type Written = { status: "saved"; path: string; baseline: string } | { status: ExternalChange };
+/** `saved`: the document's new path (realpath of the written file) and its baseline; with
+ *  `sidecarError` the text was written but its sidecar (#13) wasn't. Otherwise the file no longer
+ *  matched the baseline the save was given, and nothing was written. */
+export type Written =
+  | { status: "saved"; path: string; baseline: string; sidecarError?: string }
+  | { status: ExternalChange };
 
 /** A crash-recovery snapshot (#11, recovery.rs): the editor's `\n` text, how to encode it, where it
  *  goes, the #10 baseline from the last load or successful save, and the identity to resume. */
@@ -26,7 +32,7 @@ export interface Snapshot extends Persisted {
   format: FileFormat;
   path: string | null;
   baseline: string | null;
-  /** #13 sidecar payload; null until then. */
+  /** #13: `{ sidecar: entries }`, or null when there are none. */
   extra: unknown;
 }
 
@@ -43,8 +49,9 @@ export interface Recovery {
 
 export interface Host {
   readFile(path: string): Promise<Loaded>;
-  /** With `baseline`, writes only if the file at `path` still matches it. */
-  writeFile(path: string, contents: string, baseline: string | null): Promise<Written>;
+  /** With `baseline`, writes only if the file at `path` still matches it; then its sidecar (#13)
+   *  holds `sidecar` (empty: removed). */
+  writeFile(path: string, contents: string, baseline: string | null, sidecar: Entries): Promise<Written>;
   /** Shows the Open panel; resolves to the chosen file's canonical path (now granted) or null. */
   pickOpenPath(): Promise<string | null>;
   /** Shows the Save panel; resolves to the chosen (granted) path or null. */
@@ -74,11 +81,18 @@ export function displayName(path: string | null): string {
   return path ? path.split("/").pop() || path : "Untitled";
 }
 
+/** What is persisted: the text and the #13 entries. Both are immutable values whose identity
+ *  changes with any edit, so `same` is an O(1) "nothing changed" check. */
+type Content = { doc: Text; sidecar: Entries };
+const contentOf = (state: EditorState): Content => ({ doc: state.doc, sidecar: getEntries(state) });
+const same = (a: Content, b: Content) => a.doc === b.doc && a.sidecar === b.sidecar;
+
 export class DocumentController {
   path: string | null = null;
   private format: FileFormat = DEFAULT_FORMAT;
-  /** null: a recovered document, dirty until it is saved or discarded (#11). */
-  private saved: Text | null;
+  /** null: dirty until it is saved or discarded — a recovered document (#11), or one whose text
+   *  was saved but its sidecar write failed (#13). */
+  private saved: Content | null;
   /** What the file at `path` was when we last read or wrote it; null for a new document. */
   private baseline: string | null = null;
   private lastTitle = "";
@@ -93,7 +107,7 @@ export class DocumentController {
     private recovery?: Recovery,
   ) {
     this.editor.setState(createEditorState("", "rendered", onDocChanged));
-    this.saved = this.editor.getState().doc;
+    this.saved = contentOf(this.editor.getState());
     this.refreshTitle();
   }
 
@@ -116,11 +130,16 @@ export class DocumentController {
     return this.closing;
   }
 
+  /** Text or #13 entries differ from what was last loaded or saved, by value: undo back to the
+   *  saved state is clean, redo dirty again. */
   isDirty(): boolean {
-    const doc = this.editor.getState().doc;
+    const state = this.editor.getState();
     if (this.saved === null) return true;
-    if (doc === this.saved) return false;
-    return doc.length !== this.saved.length || !doc.eq(this.saved);
+    if (!entriesEqual(getEntries(state), this.saved.sidecar)) return true;
+    const { doc } = state;
+    const saved = this.saved.doc;
+    if (doc === saved) return false;
+    return doc.length !== saved.length || !doc.eq(saved);
   }
 
   title(dirty = this.isDirty()): string {
@@ -149,14 +168,14 @@ export class DocumentController {
 
   open = () => this.exclusive(async () => {
     if (!(await this.doConfirmDiscard())) return;
-    const approved = this.editor.getState().doc;
+    const approved = contentOf(this.editor.getState());
     const p = await this.host.pickOpenPath();
     if (p) await this.doRead(p, approved);
   }, undefined);
 
   openPath = (path: string) => this.exclusive(async () => {
     if (path === this.path && !this.isDirty()) return;
-    if (await this.doConfirmDiscard()) await this.doRead(path, this.editor.getState().doc);
+    if (await this.doConfirmDiscard()) await this.doRead(path, contentOf(this.editor.getState()));
   }, undefined);
 
   save = () => this.exclusive(() => this.doSave(), false);
@@ -167,15 +186,21 @@ export class DocumentController {
    *  (`text`, `baseline` as `read_file` returns them), so no user action can interleave between
    *  these checks and the swap. Never raises a Save prompt or an error sheet: a dirty buffer is
    *  reported, not discarded. */
-  openForAgent(path: string, text: string, baseline: string, deadlineMs: number, now: () => number = Date.now): AgentOpen {
+  openForAgent(
+    path: string,
+    text: string,
+    baseline: string,
+    deadlineMs: number,
+    now: () => number = Date.now,
+    sidecar?: SidecarRead,
+  ): AgentOpen {
     if (this.closing) return "closing";
     if (path === this.path) return "already_open";
     if (this.isBusy()) return "busy";
     if (this.isDirty()) return "dirty";
     if (now() > deadlineMs) return "busy";
-    const decoded = decode(text);
     const old = this.persisted();
-    this.load(decoded.text, decoded.format, path, baseline);
+    this.loadFromDisk(path, { text, baseline, sidecar });
     void this.release(old.id, old.generation);
     return "opened";
   }
@@ -209,8 +234,10 @@ export class DocumentController {
     const s = await this.host.takeRecovery();
     if (!s || !(await this.doConfirmDiscard())) return false;
     const old = this.persisted();
-    // #13: install `s.extra` here instead of reading the sidecar from disk.
-    this.load(s.text, s.format, s.path, s.baseline, { id: s.id, revision: s.revision, generation: s.generation }, true);
+    // The snapshot's #13 entries, never the sidecar on disk.
+    const sidecar = parseEntries((s.extra as { sidecar?: unknown } | null)?.sidecar, s.text.length);
+    const identity = { id: s.id, revision: s.revision, generation: s.generation };
+    this.load(s.text, s.format, s.path, s.baseline, { identity, recovered: true, sidecar });
     if (old.id !== s.id) await this.release(old.id, old.generation);
     // Only now (not when Recover was clicked): a cancelled guard leaves the snapshot unclaimed.
     try {
@@ -230,7 +257,8 @@ export class DocumentController {
   snapshot(): Snapshot {
     const state = this.editor.getState();
     const { path, format, baseline } = this;
-    return { ...getPersisted(state), text: state.doc.toString(), format, path, baseline, extra: null };
+    const sidecar = getEntries(state);
+    return { ...getPersisted(state), text: state.doc.toString(), format, path, baseline, extra: sidecar.length ? { sidecar } : null };
   }
 
   /** Recovery's discard; a failure is logged, never blocks the action (a leftover snapshot is
@@ -243,7 +271,8 @@ export class DocumentController {
     }
   }
 
-  /** New, Open, Reload and recovery: a fresh state, so no undo history; clean unless `recovered`.
+  /** New, Open, Reload and recovery: a fresh state with `sidecar` (#13), so no undo history; clean
+   *  unless `recovered`.
    *  Without `identity` (New, Open) a fresh document id (bridge.ts): agents holding the old id get
    *  `wrong_document`. Reload passes the kept id and values past the high-water: they get
    *  `stale_revision`. */
@@ -252,16 +281,21 @@ export class DocumentController {
     format: FileFormat,
     path: string | null,
     baseline: string | null,
-    identity?: Persisted,
-    recovered = false,
+    { identity, recovered = false, sidecar = [] }: { identity?: Persisted; recovered?: boolean; sidecar?: Entries } = {},
   ): void {
     const mode = getMode(this.editor.getState());
-    this.editor.setState(createEditorState(text, mode, this.onDocChanged, identity, path));
-    this.saved = recovered ? null : this.editor.getState().doc;
+    this.editor.setState(createEditorState(text, mode, this.onDocChanged, identity, sidecar, path));
+    this.saved = recovered ? null : contentOf(this.editor.getState());
     this.format = format;
     this.path = path;
     this.baseline = baseline;
     this.refreshTitle();
+  }
+
+  /** Open, Reload and an agent's open: the file as read (decoded) with its sidecar's entries. */
+  private loadFromDisk(path: string, loaded: Loaded, identity?: Persisted): void {
+    const { text, format } = decode(loaded.text);
+    this.load(text, format, path, loaded.baseline, { identity, sidecar: entriesFromDisk(loaded.sidecar, text.length) });
   }
 
   private async doConfirmDiscard(): Promise<boolean> {
@@ -272,8 +306,8 @@ export class DocumentController {
     return false;
   }
 
-  /** `approved` = the doc the user already agreed to drop. */
-  private async doRead(path: string, approved: Text): Promise<void> {
+  /** `approved` = the content the user already agreed to drop. */
+  private async doRead(path: string, approved: Content): Promise<void> {
     for (;;) {
       let loaded: Loaded;
       try {
@@ -282,17 +316,16 @@ export class DocumentController {
         await this.host.showError("Could not open file", String(e));
         return;
       }
-      if (this.editor.getState().doc === approved) {
-        const { text, format } = decode(loaded.text);
+      if (same(contentOf(this.editor.getState()), approved)) {
         const old = this.persisted();
-        this.load(text, format, path, loaded.baseline);
+        this.loadFromDisk(path, loaded);
         await this.release(old.id, old.generation);
         return;
       }
       // The user typed while the file was loading: ask again, then re-read
       // (they may have just saved into this very file).
       if (!(await this.doConfirmDiscard())) return;
-      approved = this.editor.getState().doc;
+      approved = contentOf(this.editor.getState());
     }
   }
 
@@ -306,21 +339,25 @@ export class DocumentController {
   }
 
   /** Checked against the baseline only when `path` is the file it belongs to; Save As elsewhere
-   *  or a new document just writes. A changed/deleted file asks Overwrite / Reload / Cancel. */
+   *  or a new document just writes. A changed/deleted file asks Overwrite / Reload / Cancel. The
+   *  text, then its sidecar (#13), in one write: a failed sidecar write is not a save. */
   private async writeTo(path: string): Promise<boolean> {
     const state = this.editor.getState(); // snapshot: edits typed during the write stay dirty
     const contents = encode(state.doc.toString(), this.format);
+    const sidecar = getEntries(state);
     let expected = path === this.path ? this.baseline : null;
     for (;;) {
       let written: Written;
       try {
-        written = await this.host.writeFile(path, contents, expected);
+        written = await this.host.writeFile(path, contents, expected, sidecar);
       } catch (e) {
         await this.host.showError("Could not save file", String(e));
         return false;
       }
       if (written.status === "saved") {
-        this.saved = state.doc;
+        const { sidecarError } = written;
+        // The text is on disk either way: its path and #10 baseline are the written file's.
+        this.saved = sidecarError ? null : { doc: state.doc, sidecar };
         // Images (#18) resolve against the document's folder: a save that moved it re-bases them.
         if (written.path !== this.path) this.editor.dispatch({ effects: setDocumentPath.of(written.path) });
         this.path = written.path;
@@ -332,6 +369,14 @@ export class DocumentController {
         const saved = marksOfIds(this.editor.getState(), liveMarkIds(state));
         if (saved.length) this.editor.dispatch({ effects: retireAgentMarks.of(saved) });
         this.refreshTitle();
+        if (sidecarError) {
+          // Still dirty: its snapshot stays, re-committed with the new path and baseline (a newer
+          // generation) before the save resolves.
+          this.editor.dispatch({ effects: metadataChanged.of(null) });
+          await this.recovery?.flush?.();
+          await this.host.showError("Sidecar not saved", `${sidecarError}\n\nThe text was saved; the document stays unsaved until its sidecar is.`);
+          return false;
+        }
         // Only now: a failed save keeps the snapshot. Edits typed during the write are at a higher
         // generation, so their snapshot is kept.
         const { id, generation } = getPersisted(state);
@@ -361,7 +406,7 @@ export class DocumentController {
    *  high-water, clean, no undo history (the Open path). Nothing changes unless the read succeeds.
    *  Counts as a discard for recovery (#11). */
   private async doReload(path: string): Promise<void> {
-    const before = this.editor.getState().doc;
+    const before = contentOf(this.editor.getState());
     let loaded: Loaded;
     try {
       loaded = await this.host.readFile(path);
@@ -370,13 +415,12 @@ export class DocumentController {
       return;
     }
     // Typed while the file was loading: those edits weren't part of what the user chose to drop.
-    if (this.editor.getState().doc !== before) {
+    if (!same(contentOf(this.editor.getState()), before)) {
       await this.host.showError("File not reloaded", "You edited the document while it was reloading, so your changes were kept.");
       return;
     }
     const { id, revision, generation } = this.persisted();
-    const { text, format } = decode(loaded.text);
-    this.load(text, format, path, loaded.baseline, { id, revision: revision + 1, generation: generation + 1 });
+    this.loadFromDisk(path, loaded, { id, revision: revision + 1, generation: generation + 1 });
     await this.release(id, generation);
   }
 }

@@ -7,6 +7,7 @@ mod images;
 mod menu;
 mod prompt;
 mod recovery;
+mod sidecar;
 mod sync;
 mod terminate;
 mod umask;
