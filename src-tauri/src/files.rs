@@ -114,10 +114,10 @@ fn write_at_with(
     tmp.as_file().sync_all().map_err(fail)?;
     let perms = match existing {
         Some(meta) => meta.permissions(),
-        // New file: NamedTempFile is 0600; use a normal document mode.
+        // New file: NamedTempFile is 0600; use the mode the umask allows.
         None => {
             use std::os::unix::fs::PermissionsExt;
-            fs::Permissions::from_mode(0o644)
+            fs::Permissions::from_mode(crate::umask::new_file_mode())
         }
     };
     tmp.as_file().set_permissions(perms).map_err(fail)?;
@@ -268,6 +268,11 @@ mod tests {
     use crate::grants::tests::dir;
     use std::os::unix::fs::{symlink, PermissionsExt};
 
+    /// `p`'s permission bits.
+    fn mode(p: &Path) -> u32 {
+        fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
     /// Grants for exactly `p`.
     fn granting(p: &Path) -> Grants {
         let g = Grants::default();
@@ -361,11 +366,50 @@ mod tests {
     }
 
     #[test]
-    fn new_file_gets_default_mode_644() {
+    fn new_file_gets_the_umask_mode() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("new.md");
         write_granted(&granting(&p), &p, "x").unwrap();
-        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o644);
+        assert_eq!(mode(&p), crate::umask::new_file_mode());
+    }
+
+    /// The umask is per process and read once: each mask is tried in a child process running only
+    /// [`umask_child`] (all started at once, then awaited).
+    #[test]
+    fn new_files_honour_the_umask() {
+        let masks = ["077", "027", "022", "002", "000", "007", "277"];
+        let children: Vec<_> = masks.iter().map(|m| crate::test_child::spawn("files::tests::umask_child", ("SHRIKE_UMASK_CHILD", m))).collect();
+        for (mask, child) in masks.iter().zip(children) {
+            crate::test_child::check(child, &format!("umask {mask}"));
+        }
+    }
+
+    #[test]
+    #[ignore = "run by new_files_honour_the_umask in its own process"]
+    fn umask_child() {
+        let Some(mask) = crate::umask::child_mask() else { return };
+        // Before the mask: under one removing owner bits (0277) the folder would be unwritable.
+        let dir = tempfile::tempdir().unwrap();
+        // SAFETY: this process runs only this test, on one thread.
+        unsafe { libc::umask(mask as libc::mode_t) };
+        crate::umask::init();
+        let want = 0o666 & !mask; // 0277 → 0400: owner bits removed by the umask stay removed
+
+        // A new document: as the umask allows.
+        let p = dir.path().join("new.md");
+        write_granted(&granting(&p), &p, "x").unwrap();
+        assert_eq!(mode(&p), want);
+
+        // An existing document keeps its mode, even one looser than the umask allows.
+        let old = dir.path().join("old.md");
+        fs::write(&old, "a").unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o664)).unwrap();
+        write_granted(&granting(&old), &old, "b").unwrap();
+        assert_eq!(mode(&old), 0o664);
+
+        // The umask itself is left as it was.
+        // SAFETY: as above.
+        assert_eq!(u32::from(unsafe { libc::umask(0) }), mask);
     }
 
     #[test]

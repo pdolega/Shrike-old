@@ -49,6 +49,56 @@ describe("headings", () => {
     expect(ds.some((d) => d.cls === "cm-h1" && d.from === 0)).toBe(true);
     expect(hiddenText(doc, ds)).toContain("=====");
   });
+  describe("multi-line setext (#20)", () => {
+    const lineCls = (doc: string, ds: D[]) => {
+      let at = 0;
+      return doc.split("\n").slice(0, -1).map((l) => {
+        const from = at;
+        at += l.length + 1;
+        return ds.filter((d) => d.from === from && d.to === from && d.cls).map((d) => d.cls).join(" ");
+      });
+    };
+    test.each([
+      ["=", "cm-h1"],
+      ["-", "cm-h2"],
+    ])("every text line styled, underline line unstyled and hidden off the cursor (%s)", (ch, cls) => {
+      const doc = `one\ntwo *em*\nthree\n${ch.repeat(3)}\n\nbody\n`;
+      const ds = decos(doc, cursor(doc.indexOf("body")));
+      expect(lineCls(doc, ds)).toEqual([cls, cls, cls, "", "", ""]);
+      expect(hiddenText(doc, ds)).toEqual(["*", "*", ch.repeat(3)]);
+    });
+    test("underline shown on its own line; per-line marker rule elsewhere", () => {
+      const doc = "one\ntwo\n===\n";
+      expect(hiddenText(doc, decos(doc, cursor(doc.indexOf("==="))))).toEqual([]);
+      expect(hiddenText(doc, decos(doc, cursor(0)))).toEqual(["==="]);
+      expect(lineCls(doc, decos(doc, cursor(doc.indexOf("==="))))).toEqual(["cm-h1", "cm-h1", ""]);
+    });
+    test("in a blockquote: every text line is a heading (precedence over quote)", () => {
+      const doc = "> one\n> two\n> ===\n";
+      expect(lineCls(doc, decos(doc, cursor(doc.length)))).toEqual(["cm-h1", "cm-h1", "cm-quote"]);
+    });
+    test("clipped to the visible ranges", () => {
+      const doc = "one\ntwo\nthree\n===\n";
+      const ds = decos(doc, cursor(doc.length), [{ from: doc.indexOf("two"), to: doc.indexOf("three") + 2 }]);
+      expect(lineCls(doc, ds)).toEqual(["", "cm-h1", "cm-h1", ""]);
+      const under = decos(doc, cursor(doc.length), [{ from: doc.indexOf("==="), to: doc.length }]);
+      expect(lineCls(doc, under)).toEqual(["", "", "", ""]);
+      expect(hiddenText(doc, under)).toEqual(["==="]);
+    });
+    test.each([
+      ["thematic break after a blank", "a\n\n---"],
+      ["not an underline", "a\n=== x"],
+      ["equals in text", "a\n= b"],
+      ["list then rule", "- a\n---"],
+      ["code block then rule", "    a\n\n---"],
+      ["inside a code fence", "```\na\n===\n```"],
+    ])("never hides real text: %s", (_, src) => {
+      const doc = `x\n\n${src}\n`;
+      const ds = decos(doc, cursor(0));
+      expect(hiddenText(doc, ds).filter((t) => /[=a-z]/.test(t))).toEqual([]);
+      expect(ds.some((d) => d.cls?.startsWith("cm-h"))).toBe(false);
+    });
+  });
   test("heading inside blockquote is a heading (precedence over quote)", () => {
     const doc = "x\n\n> # Quoted\n";
     const line = doc.indexOf(">");
@@ -425,6 +475,42 @@ describe("blocks", () => {
     const doc = "x\n\n```\nlet a\n```\n";
     expect(decos(doc, cursor(0)).filter((d) => d.cls === "cm-codeblock")).toHaveLength(3);
   });
+  describe("fence info string (#20)", () => {
+    test.each([
+      ["```js\nlet a\n```", ["```js", "```"], 3],
+      ["```js title=\"a b\"\nlet a\n```", ['```js title="a b"', "```"], 3],
+      ["~~~ py\nz\n~~~", ["~~~ py", "~~~"], 3],
+      ["````md\n```\n````", ["````md", "````"], 3],
+      ["```\nlet a\n```", ["```", "```"], 3],
+      ["> ```js\n> a\n> ```", ["```js", "```"], 3],
+      ["- a\n\n  ```js\n  b\n  ```", ["```js", "```"], 3], // the list item's own lines are no code
+    ])("%j: fence and info hidden as one range off the cursor line", (src, hidden, codeLines) => {
+      const doc = `x\n\n${src}\n`;
+      const ds = decos(doc, cursor(0));
+      expect(hiddenText(doc, ds)).toEqual(hidden);
+      expect(ds.filter((d) => d.cls === "cm-codeblock")).toHaveLength(codeLines);
+    });
+    test("shown on the cursor line (and in a revealed range); the other fence stays hidden", () => {
+      const doc = "x\n\n```js\nlet a\n```\n";
+      expect(hiddenText(doc, decos(doc, cursor(doc.indexOf("js"))))).toEqual(["```"]);
+      expect(hiddenText(doc, decosOf(stateOf(doc, cursor(0), revealedOf(doc.indexOf("js")))))).toEqual(["```"]);
+    });
+    test("clipped to a visible range that cuts the info string", () => {
+      const doc = "x\n\n```javascript\nlet a\n```\n";
+      const at = doc.indexOf("script");
+      expect(hiddenText(doc, decos(doc, cursor(0), [{ from: at, to: doc.length }]))).toEqual(["script", "```"]);
+      expect(hiddenText(doc, decos(doc, cursor(0), [{ from: 0, to: doc.indexOf("java") + 2 }]))).toEqual(["```ja"]);
+    });
+    test.each([
+      ["code text after an info-less fence", "```\njs\n```", ["```", "```"]],
+      ["inline code with a word after", "a `` `js` `` b", ["``", "``"]],
+      ["unclosed fence", "```js\nlet a", ["```js"]],
+      ["indented code", "    ```js\n    a", []],
+    ])("never hides real text: %s", (_, src, hidden) => {
+      const doc = `x\n\n${src}\n`;
+      expect(hiddenText(doc, decos(doc, cursor(0)))).toEqual(hidden);
+    });
+  });
   test("blockquote line gets cm-quote", () => {
     const doc = "x\n\n> quoted\n";
     expect(decos(doc, cursor(0)).some((d) => d.cls === "cm-quote")).toBe(true);
@@ -454,14 +540,49 @@ describe("ranges", () => {
 });
 
 describe("performance", () => {
+  /** Builds the decorations for `visible` under a select-all, counting the document line lookups,
+   *  the document traversal (iterator steps and sliced characters: round 1, R1-02) and the
+   *  line-overlap checks against the selection (structural, not wall time: #20). */
+  function work(lines: number, visible: { from: number; to: number }) {
+    const doc = "**b** line\n".repeat(lines);
+    const state = EditorState.create({ doc, selection: EditorSelection.single(0, doc.length), extensions: markdown({ base: markdownLanguage }) });
+    ensureSyntaxTree(state, visible.to, 5000); // what the view has parsed: at least the visible part
+    const text = state.doc as unknown as Record<string, (...args: unknown[]) => unknown>;
+    /** Replaces `text[name]` with a call to it that also hands its result to `seen`. */
+    const wrap = <T,>(name: string, seen: (out: T) => void) => {
+      const real = text[name].bind(text);
+      text[name] = (...args) => {
+        const out = real(...args) as T;
+        seen(out);
+        return out;
+      };
+    };
+    let lookups = 0, traversed = 0;
+    wrap("lineAt", () => lookups++);
+    for (const name of ["iter", "iterRange", "iterLines"])
+      wrap<{ next(skip?: number): unknown }>(name, (it) => {
+        const next = it.next.bind(it);
+        it.next = (skip) => (traversed++, next(skip));
+      });
+    for (const name of ["sliceString", "toString"]) wrap<string>(name, (out) => (traversed += out.length));
+    const sel = state.selection as unknown as { ranges: readonly unknown[] };
+    const ranges = sel.ranges;
+    let checks = 0;
+    Object.defineProperty(sel, "ranges", { get: () => (checks++, ranges) });
+    const ds = decosOf(state, [visible]);
+    return { lookups, traversed, checks, decos: ds.length };
+  }
   test("select-all on a huge document costs O(visible lines), not O(selected lines)", () => {
-    const doc = "**b** line\n".repeat(2_000_000);
-    const state = EditorState.create({ doc, selection: EditorSelection.single(0, doc.length) });
-    const visible = [{ from: 0, to: 2000 }];
-    buildDecorations(state, visible); // warm up
-    const t0 = performance.now();
-    for (let i = 0; i < 5; i++) buildDecorations(state, visible);
-    expect((performance.now() - t0) / 5).toBeLessThan(10);
+    const visible = { from: 0, to: 2199 }; // 200 lines of "**b** line"
+    const small = work(1_000, visible);
+    const huge = work(200_000, visible);
+    // The same visible text, the same work, whatever the document and selection size.
+    expect(huge).toEqual(small);
+    expect(huge.decos).toBe(200); // cm-strong per line; every line is selected, so no marker is hidden
+    // Bounded by the visible lines: one lookup and one selection check per marker (two per line).
+    expect(huge.lookups).toBeLessThanOrEqual(200 * 2);
+    expect(huge.checks).toBeLessThanOrEqual(200 * 2);
+    expect(huge.traversed).toBeLessThanOrEqual(visible.to); // at most the visible text, once
   });
 });
 

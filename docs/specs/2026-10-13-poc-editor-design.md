@@ -39,6 +39,13 @@ Foundation for later AI + MCP work; none of that is in scope here.
 - Click toggles the source: `[ ]` → `[x]`, `[x]`/`[X]` → `[ ]`. One transaction, user event `input.toggle`, its own undo step (`isolateHistory: full`). Selection and focus are not moved; the native checkbox never flips on its own. Frozen / read-only editor: nothing changes. The #14/#15 session filter treats it as any user edit (dropped inside a guarded passage). No keyboard shortcut: on the active line the marker is plain text to edit.
 - Source view: unchanged (no strike style, no checkboxes).
 
+### Rendered-view polish (#20)
+
+- Setext heading over several lines: every text line gets the level's class; the underline line (`===` / `---`) gets none and its marker follows the marker rule (off the active line: an empty line).
+- Fenced code info string (```` ```js ````, `~~~ py`): hidden together with its opening fence as one range off the active line, shown on it. Code block lines keep `cm-codeblock`; no language-specific highlighting.
+- Finder open at launch: Rust both stores the path for `take_initial_file` and emits `open-path` (later Finder opens need the emit). The frontend treats the pair as one delivery: an `open-path` for the same path before the answer is awaited by it (still opening, or its error already shown), one after it is dropped while the launch open runs. Every other `open-path` runs, the same path again included.
+- New files: a newly created document gets `0666 & ~umask` (0644 under the usual 022, 0600 under 077), like `open(O_CREAT, 0666)`; an existing file keeps its mode. The umask is read once, first thing in `run()` (set + restore: macOS has no read-only getter), before any thread exists.
+
 Out of scope: AI, MCP, tables/images widgets, sidebar/multi-file, tabs, autosave, settings UI,
 file associations, cross-platform builds, code signing.
 

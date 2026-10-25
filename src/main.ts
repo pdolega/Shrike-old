@@ -125,9 +125,19 @@ async function boot() {
       }
     };
 
-    // open-path listener first, then take_initial_file (a Finder open in between arrives twice; harmless).
+    // open-path listener first, then take_initial_file. A Finder open at launch can arrive both
+    // ways (Rust stores it and emits open-path), in either order: one delivery (#20). Whichever
+    // comes second joins the first: an event before the answer is awaited, not repeated, by it
+    // (still opening, or its error already shown); an event after it is dropped while that open
+    // is still running. Any other open-path runs, the same path again included.
+    let early: Map<string, Promise<void>> | null = new Map();
+    let launch: string | null = null;
     await listen<string>("menu", (e) => run(e.payload));
-    await listen<string>("open-path", (e) => void controller.openPath(e.payload).catch(report));
+    await listen<string>("open-path", (e) => {
+      if (e.payload === launch) return void (launch = null);
+      const opening = controller.openPath(e.payload).catch(report);
+      early?.set(e.payload, opening);
+    });
     await listen<number>("quit-request", (e) => void quit(e.payload).catch(report));
     // From here a Dock/logout/AppleScript quit waits for the guard; before, Rust lets it through.
     await invoke("quit_guard_ready");
@@ -139,7 +149,14 @@ async function boot() {
     // Window is already visible (and listeners installed), so a slow or failing launch file can't
     // leave it hidden; its error sheet shows over the window. Awaited only to time mark_ready.
     const initial = await invoke<string | null>("take_initial_file");
-    if (initial) await controller.openPath(initial).catch(report);
+    const before = early.get(initial ?? "");
+    early = null;
+    if (before) await before;
+    else if (initial) {
+      launch = initial;
+      await controller.openPath(initial).catch(report);
+      launch = null;
+    }
   } catch (e) {
     console.error("boot failed", e);
   } finally {
